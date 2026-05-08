@@ -1,0 +1,1005 @@
+"""매매 실행 에이전트 - 워치리스트 기반 장중 능동 매매"""
+import json
+import logging
+import time
+from datetime import datetime
+
+from agents.base import AgentResult, BaseAgent
+from core.claude_client import ClaudeClient
+from core.database import Database
+from core.risk_guard import RiskGuard
+from services.kis_api import KISApiService
+
+logger = logging.getLogger(__name__)
+
+
+class TradingAgent(BaseAgent):
+    """워치리스트 기반 매매 실행 에이전트
+
+    아침 파이프라인: save_watchlist() → DB 저장만
+    동시호가(08:30): execute_premarket_orders()
+    장중 모니터링: check_watchlist_entry() (5분마다)
+    """
+
+    def __init__(
+        self,
+        claude: ClaudeClient,
+        db: Database,
+        risk_guard: RiskGuard,
+        model: str = "sonnet",
+    ):
+        super().__init__(claude, db, model)
+        self._risk_guard = risk_guard
+        try:
+            self._kis = KISApiService.get_instance()
+        except ValueError as e:
+            logger.error("[매매] KIS API 초기화 실패: %s", e)
+            self._kis = None
+
+        # 종목별 주문 실패 횟수 (중복 주문 방지)
+        self._order_fail_count: dict[str, int] = {}
+        self._MAX_ORDER_RETRIES = 3
+
+    def reset_fail_counts(self):
+        """재분석 후 실패 카운터 초기화 (새 목표가로 재시도 허용)"""
+        if self._order_fail_count:
+            logger.info("[매매] 실패 카운터 초기화: %d건", len(self._order_fail_count))
+            self._order_fail_count.clear()
+
+    def reconcile_orders(self):
+        """시스템 시작 시 미정산 주문 정리
+
+        1. KIS에 남아있는 미체결 주문 전량 취소
+        2. 미처리 동시호가 pending 상태 정리
+        """
+        # 1. KIS 미체결 주문 취소
+        if self._kis:
+            try:
+                unfilled = self._kis.get_unfilled_orders()
+                if unfilled:
+                    logger.warning("[정산] KIS 미체결 주문 %d건 발견 — 전량 취소", len(unfilled))
+                    for order in unfilled:
+                        remain = order.get("remain_qty", 0)
+                        if remain > 0:
+                            try:
+                                logger.warning(
+                                    "[정산] 취소: %s %s주 (주문번호: %s)",
+                                    order.get("stock_name", order.get("stock_code", "?")),
+                                    remain, order.get("order_no", ""),
+                                )
+                                self._kis.cancel_order(
+                                    order["order_no"], order.get("stock_code", ""), remain,
+                                )
+                            except Exception as cancel_err:
+                                logger.error("[정산] 개별 주문 취소 실패 (%s): %s", order.get("order_no", "?"), cancel_err)
+                else:
+                    logger.info("[정산] KIS 미체결 주문 없음")
+            except Exception as e:
+                logger.error("[정산] KIS 미체결 주문 조회/취소 실패: %s", e)
+
+        # 2. 미처리 동시호가 pending 상태 정리
+        raw = self._db.get_state("premarket_pending_orders")
+        if raw and raw.strip() not in ("", "[]"):
+            logger.warning("[정산] 미처리 동시호가 주문 상태 발견 — 정리")
+            self._db.set_state("premarket_pending_orders", "")
+
+    @property
+    def name(self) -> str:
+        return "매매 에이전트"
+
+    @property
+    def role_prompt(self) -> str:
+        return "매매 실행 에이전트 - 워치리스트 기반 주문 실행 및 결과 기록"
+
+    # ================================================================
+    # 아침 파이프라인 최종: 워치리스트 DB 저장
+    # ================================================================
+
+    def save_watchlist(self, pipeline_result: AgentResult, reanalysis: bool = False) -> AgentResult:
+        """파이프라인 결정 → 워치리스트 가드 검증 → DB 저장 (주문 실행 없음)"""
+        if not pipeline_result.success:
+            return AgentResult(
+                agent_name=self.name,
+                success=False,
+                data={},
+                summary="파이프라인 결정이 실패해서 워치리스트 저장 불가",
+            )
+
+        decision = pipeline_result.data.get("decision", "CANCEL")
+        if decision in ("HOLD", "CANCEL"):
+            return AgentResult(
+                agent_name=self.name,
+                success=True,
+                data={"decision": decision, "watchlist_count": 0},
+                summary=f"워치리스트 없음 (결정: {decision})",
+            )
+
+        watchlist = pipeline_result.data.get("final_watchlist", [])
+        if not watchlist:
+            return AgentResult(
+                agent_name=self.name,
+                success=True,
+                data={"decision": decision, "watchlist_count": 0},
+                summary="워치리스트가 비어있음",
+            )
+
+        # 워치리스트 가드 검증
+        guard_result = self._risk_guard.validate_watchlist(watchlist)
+
+        if guard_result.circuit_breaker_active:
+            return AgentResult(
+                agent_name=self.name,
+                success=False,
+                data={"decision": "BLOCKED", "reason": "서킷 브레이커 발동"},
+                summary="서킷 브레이커 발동 - 워치리스트 저장 차단",
+            )
+
+        if guard_result.warnings:
+            for w in guard_result.warnings:
+                logger.warning("[워치리스트 가드] %s", w)
+
+        approved = guard_result.approved_trades
+        if not approved:
+            return AgentResult(
+                agent_name=self.name,
+                success=True,
+                data={"decision": "ALL_BLOCKED", "blocked": len(guard_result.blocked_trades)},
+                summary=f"워치리스트 전체 {len(guard_result.blocked_trades)}건 차단",
+            )
+
+        # DB 저장
+        today = datetime.now().strftime("%Y-%m-%d")
+        items = []
+        for item in approved:
+            items.append({
+                "date": today,
+                "stock_code": item["stock_code"],
+                "stock_name": item.get("stock_name", ""),
+                "action": item["action"],
+                "entry_price": item["entry_price"],
+                "chase_limit": item.get("chase_limit", item["entry_price"]),
+                "cancel_below": item.get("cancel_below", item["entry_price"] * 0.95),
+                "take_profit_price": item.get("take_profit_price"),
+                "stop_loss_price": item.get("stop_loss_price"),
+                "position_pct": item["position_pct"],
+                "pre_market": item.get("pre_market", False),
+                "reason": item.get("reason", ""),
+            })
+
+        if reanalysis:
+            self._db.save_reanalysis_watchlist(items)
+        else:
+            self._db.save_watchlist(items)
+        blocked_count = len(guard_result.blocked_trades)
+
+        summary = (
+            f"워치리스트 저장: {len(items)}종목 "
+            f"(동시호가: {sum(1 for i in items if i['pre_market'])}종목) "
+            f"| 차단: {blocked_count}건"
+        )
+
+        self._db.save_agent_report(
+            agent_name=self.name,
+            report_type="WatchlistSaved",
+            content=summary,
+            summary=summary,
+        )
+
+        return AgentResult(
+            agent_name=self.name,
+            success=True,
+            data={
+                "decision": decision,
+                "watchlist_count": len(items),
+                "blocked_count": blocked_count,
+                "warnings": guard_result.warnings,
+            },
+            summary=summary,
+        )
+
+    # ================================================================
+    # 동시호가 주문 (08:30)
+    # ================================================================
+
+    def execute_premarket_orders(self) -> list[dict]:
+        """pre_market=true 종목에 대해 지정가 주문 접수 (체결 확인은 별도)
+
+        주문 접수만 하고 포트폴리오/상태는 변경하지 않음.
+        주문번호를 pipeline_state에 저장해두고,
+        check_premarket_fills()에서 체결 여부를 확인한 후 반영.
+        """
+        today = datetime.now().strftime("%Y-%m-%d")
+        premarket_items = self._db.get_premarket_watchlist(today)
+
+        if not premarket_items:
+            logger.info("[동시호가] 대상 종목 없음")
+            return []
+
+        logger.info("[동시호가] %d종목 지정가 주문 접수 시작", len(premarket_items))
+        executions = []
+        pending_orders = []
+
+        for item in premarket_items:
+            qty = self._calc_quantity(item)
+            if qty <= 0:
+                continue
+
+            stock_code = item["stock_code"]
+            stock_name = item["stock_name"]
+            action = item["action"]
+            entry_price = int(item["entry_price"])
+
+            # 예상체결가 조회 → 주문 가격 보정 (매수만, 매도는 즉시 실행 원칙)
+            order_price = entry_price
+            premarket_gap_limit = self._risk_guard._config.max_price_gap_pct  # 동시호가도 동일 갭 허용
+            if self._kis and action == "BUY":
+                expected = self._kis.get_expected_price(stock_code)
+                exp_price = expected.get("expected_price", 0)
+                if exp_price > 0:
+                    gap_pct = (exp_price - entry_price) / entry_price
+                    if abs(gap_pct) > premarket_gap_limit:
+                        logger.warning(
+                            "[동시호가] %s 예상체결가 %s원이 목표가 %s원 대비 %+.1f%% (허용 ±%.0f%%) → 주문 건너뜀",
+                            stock_name, f"{exp_price:,}", f"{entry_price:,}",
+                            gap_pct * 100, premarket_gap_limit * 100,
+                        )
+                        executions.append({
+                            "stock_code": stock_code, "stock_name": stock_name,
+                            "action": action, "price": entry_price, "quantity": qty,
+                            "total_amount": entry_price * qty, "status": "SKIPPED",
+                            "phase": "동시호가(1차)",
+                            "message": f"예상체결가 갭 초과 ({gap_pct:+.1%})",
+                            "executed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        })
+                        continue
+                    order_price = exp_price
+                    # 수량 재계산: 예상체결가 기준으로 투자금 초과 방지
+                    if order_price > entry_price:
+                        planned_amount = entry_price * qty
+                        qty = planned_amount // order_price
+                        if qty <= 0:
+                            continue
+                    logger.info(
+                        "[동시호가] %s 예상체결가 %s원 반영 (목표가 %s원 → %+.1f%%, %d주)",
+                        stock_name, f"{exp_price:,}", f"{entry_price:,}", gap_pct * 100, qty,
+                    )
+
+            logger.info(
+                "[동시호가] %s %s %s주 @ %s원 (지정가)",
+                action, stock_name, qty, f"{order_price:,}",
+            )
+
+            if self._kis is None:
+                order_result = {"success": False, "error": "KIS API 미초기화"}
+            elif action == "BUY":
+                order_result = self._kis.buy_limit_order(stock_code, qty, order_price)
+            elif action == "SELL":
+                order_result = self._kis.sell_limit_order(stock_code, qty, order_price)
+            else:
+                order_result = {"success": False, "error": f"알 수 없는 action: {action}"}
+
+            order_no = order_result.get("order_no", "")
+            status = "SUBMITTED" if order_result.get("success") else "FAILED"
+
+            error_msg = order_result.get("message") or order_result.get("error", "")
+            execution = {
+                "stock_code": stock_code,
+                "stock_name": stock_name,
+                "action": action,
+                "price": order_price,
+                "quantity": qty,
+                "total_amount": order_price * qty,
+                "status": status,
+                "phase": "동시호가(1차)",
+                "order_no": order_no,
+                "message": error_msg,
+                "executed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            executions.append(execution)
+            self._db.save_trade_execution(execution)
+
+            if status == "FAILED":
+                logger.error("[동시호가] 주문 접수 실패: %s - %s", stock_name, error_msg)
+            else:
+                logger.info("[동시호가] 주문 접수 완료: %s (주문번호: %s) - 체결 대기", stock_name, order_no)
+                pending_orders.append({
+                    "stock_code": stock_code,
+                    "stock_name": stock_name,
+                    "action": action,
+                    "order_no": order_no,
+                    "quantity": qty,
+                    "entry_price": entry_price,
+                    "order_price": order_price,
+                })
+
+        # 주문번호를 DB에 저장 → check_premarket_fills()에서 사용
+        if pending_orders:
+            self._db.set_state(
+                "premarket_pending_orders",
+                json.dumps(pending_orders, ensure_ascii=False),
+            )
+
+        if executions:
+            submitted = sum(1 for e in executions if e["status"] == "SUBMITTED")
+            premarket_summary = f"동시호가 주문 접수: {submitted}건 (체결 대기 중)"
+            self._db.save_agent_report(
+                agent_name=self.name,
+                report_type="PremarketOrder",
+                content=premarket_summary,
+                summary=premarket_summary,
+            )
+
+        return executions
+
+    def check_premarket_fills(self) -> list[dict]:
+        """동시호가 주문 체결 확인 → 체결 반영 / 미체결 취소
+
+        09:05 첫 모니터링 사이클에서 호출.
+        체결된 주문: 포트폴리오 반영 + FILLED
+        미체결 주문: 취소 + PENDING 유지 (장중 진입으로 전환)
+        """
+        raw = self._db.get_state("premarket_pending_orders")
+        if not raw:
+            return []
+
+        try:
+            pending_orders = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            self._db.set_state("premarket_pending_orders", "")
+            return []
+
+        if not pending_orders:
+            return []
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        results = []
+
+        # 한투 API에서 미체결 주문 조회
+        # 모의투자는 미체결 조회 API 미지원 → RuntimeError 발생 → 잔고 조회로 대체
+        unfilled_orders = {}
+        use_balance_fallback = False
+
+        if self._kis:
+            try:
+                for order in self._kis.get_unfilled_orders():
+                    unfilled_orders[order["order_no"]] = order
+            except Exception as e:
+                logger.warning(
+                    "[동시호가] 미체결 조회 실패: %s — 잔고 조회로 체결 확인 전환", e
+                )
+                use_balance_fallback = True
+
+        # 잔고 조회 기반 체결 확인 (미체결 API 실패 시)
+        if use_balance_fallback:
+            return self._check_premarket_fills_via_balance(pending_orders, today)
+
+        for pending in pending_orders:
+            order_no = pending["order_no"]
+            stock_code = pending["stock_code"]
+            stock_name = pending["stock_name"]
+            action = pending["action"]
+            qty = pending["quantity"]
+            entry_price = pending["entry_price"]
+            order_price = pending.get("order_price", entry_price)
+
+            unfilled = unfilled_orders.get(order_no)
+
+            if unfilled and unfilled["remain_qty"] > 0:
+                # 미체결 → 주문 취소
+                filled_qty = unfilled.get("filled_qty", 0)
+
+                if self._kis:
+                    self._kis.cancel_order(order_no, stock_code, unfilled["remain_qty"])
+
+                if filled_qty > 0:
+                    # 부분 체결: 체결분 반영 + 잔여 수량은 PENDING 유지 → 장중 재진입
+                    logger.info(
+                        "[동시호가 체결확인] %s 부분체결: %d/%d주 @ %s원 → 체결분 반영, 나머지 장중 전환",
+                        stock_name, filled_qty, qty, f"{order_price:,}",
+                    )
+                    with self._db.transaction():
+                        if action == "BUY":
+                            self._update_portfolio_after_buy(
+                                {"stock_code": stock_code, "stock_name": stock_name,
+                                 "target_price": order_price, "quantity": filled_qty},
+                                filled_price=order_price,
+                            )
+                        elif action == "SELL":
+                            self._update_portfolio_after_sell({"stock_code": stock_code, "quantity": filled_qty})
+                        # 체결 수량 기록 → 장중 재시도 시 차감용
+                        self._db.update_watchlist_status(
+                            today, stock_code, "PENDING",
+                            first_fill_qty=filled_qty, first_fill_price=order_price,
+                            first_fill_at=datetime.now().strftime("%H:%M:%S"),
+                        )
+                    results.append({"stock_code": stock_code, "status": "PARTIAL_FILLED", "filled_qty": filled_qty})
+                else:
+                    # 완전 미체결 → PENDING 유지 → 장중 재진입
+                    logger.info(
+                        "[동시호가 체결확인] %s 미체결 → 주문 취소, 장중 진입 대기로 전환",
+                        stock_name,
+                    )
+                    self._db.update_trade_execution_status(stock_code, today, "CANCELLED")
+                    results.append({"stock_code": stock_code, "status": "UNFILLED_CANCELLED"})
+
+                # 부분 체결·완전 미체결 공통: 현재가 기준으로 진입 밴드 재산정
+                self._recalculate_entry_band(today, stock_code, stock_name)
+            else:
+                # 체결 완료 (미체결 목록에 없음 = 전량 체결)
+                logger.info("[동시호가 체결확인] %s 전량 체결: %d주 @ %s원", stock_name, qty, f"{order_price:,}")
+                with self._db.transaction():
+                    if action == "BUY":
+                        self._update_portfolio_after_buy(
+                            {"stock_code": stock_code, "stock_name": stock_name,
+                             "target_price": order_price, "quantity": qty},
+                            filled_price=order_price,
+                        )
+                    elif action == "SELL":
+                        self._update_portfolio_after_sell({"stock_code": stock_code, "quantity": qty})
+                    self._db.update_watchlist_status(today, stock_code, "FILLED")
+                    self._db.update_trade_execution_status(stock_code, today, "EXECUTED")
+                results.append({"stock_code": stock_code, "status": "FILLED", "filled_qty": qty})
+
+        # 처리 완료 후 DB에서 제거
+        self._db.set_state("premarket_pending_orders", "")
+
+        filled_count = sum(1 for r in results if r["status"] in ("FILLED", "PARTIAL_FILLED"))
+        if results:
+            fill_summary = f"동시호가 체결확인: 체결 {filled_count}건, 미체결 취소 {len(results) - filled_count}건"
+            self._db.save_agent_report(
+                agent_name=self.name,
+                report_type="PremarketFillCheck",
+                content=fill_summary,
+                summary=fill_summary,
+            )
+
+        return results
+
+    def _check_premarket_fills_via_balance(
+        self, pending_orders: list[dict], today: str
+    ) -> list[dict]:
+        """잔고 조회로 동시호가 체결 여부 확인 (미체결 API 미지원 시 대체).
+
+        잔고에 해당 종목이 주문 수량 이상 있으면 체결로 판단.
+        없으면 미체결로 판단하여 장중 재진입 대기로 전환.
+        """
+        if self._kis is None:
+            logger.error("[동시호가] KIS API 미초기화 — 잔고 조회 불가")
+            return []
+
+        balance = self._kis.get_balance()
+        if "error" in balance:
+            logger.error("[동시호가] 잔고 조회 실패: %s — 체결 확인 불가", balance["error"])
+            return []
+
+        holdings_map = {h["stock_code"]: h for h in balance.get("holdings", [])}
+        results = []
+
+        for pending in pending_orders:
+            stock_code = pending["stock_code"]
+            stock_name = pending["stock_name"]
+            action = pending["action"]
+            qty = pending["quantity"]
+            entry_price = pending["entry_price"]
+            order_price = pending.get("order_price", entry_price)
+
+            if action == "BUY":
+                holding = holdings_map.get(stock_code)
+                if holding and holding.get("quantity", 0) >= qty:
+                    # 잔고에 주문 수량 이상 있음 → 체결됨
+                    filled_price = holding.get("avg_price") or order_price
+                    logger.info(
+                        "[동시호가 체결확인] %s 전량 체결(잔고 확인): %d주 @ %s원",
+                        stock_name, qty, f"{int(filled_price):,}",
+                    )
+                    with self._db.transaction():
+                        self._update_portfolio_after_buy(
+                            {"stock_code": stock_code, "stock_name": stock_name,
+                             "target_price": order_price, "quantity": qty},
+                            filled_price=int(filled_price),
+                        )
+                        self._db.update_watchlist_status(today, stock_code, "FILLED")
+                        self._db.update_trade_execution_status(stock_code, today, "EXECUTED")
+                    results.append({"stock_code": stock_code, "status": "FILLED", "filled_qty": qty})
+                else:
+                    # 잔고에 없음 → 미체결
+                    logger.info(
+                        "[동시호가 체결확인] %s 미체결(잔고 확인) → 장중 진입 대기로 전환",
+                        stock_name,
+                    )
+                    self._db.update_trade_execution_status(stock_code, today, "CANCELLED")
+                    self._recalculate_entry_band(today, stock_code, stock_name)
+                    results.append({"stock_code": stock_code, "status": "UNFILLED_CANCELLED"})
+
+            elif action == "SELL":
+                holding = holdings_map.get(stock_code)
+                remaining_qty = holding.get("quantity", 0) if holding else 0
+                if remaining_qty < qty:
+                    # 잔고 수량이 주문 수량보다 적음 → 체결됨
+                    logger.info(
+                        "[동시호가 체결확인] %s 매도 체결(잔고 확인): %d주",
+                        stock_name, qty,
+                    )
+                    with self._db.transaction():
+                        self._update_portfolio_after_sell({"stock_code": stock_code, "quantity": qty})
+                        self._db.update_watchlist_status(today, stock_code, "FILLED")
+                        self._db.update_trade_execution_status(stock_code, today, "EXECUTED")
+                    results.append({"stock_code": stock_code, "status": "FILLED", "filled_qty": qty})
+                else:
+                    logger.info(
+                        "[동시호가 체결확인] %s 매도 미체결(잔고 확인) → 장중 진입 대기",
+                        stock_name,
+                    )
+                    self._db.update_trade_execution_status(stock_code, today, "CANCELLED")
+                    self._recalculate_entry_band(today, stock_code, stock_name)
+                    results.append({"stock_code": stock_code, "status": "UNFILLED_CANCELLED"})
+
+        self._db.set_state("premarket_pending_orders", "")
+
+        filled_count = sum(1 for r in results if r["status"] == "FILLED")
+        if results:
+            fill_summary = f"동시호가 체결확인(잔고): 체결 {filled_count}건, 미체결 {len(results) - filled_count}건"
+            self._db.save_agent_report(
+                agent_name=self.name,
+                report_type="PremarketFillCheck",
+                content=fill_summary,
+                summary=fill_summary,
+            )
+
+        return results
+
+    # ================================================================
+    # 장중 워치리스트 진입 체크 (5분마다 모니터링에서 호출)
+    # ================================================================
+
+    def check_watchlist_entry(self) -> list[dict]:
+        """활성 워치리스트의 진입 조건 체크 (전량 일괄 매수)"""
+        # 동시호가 미체결 확인 (첫 사이클에서 처리, 이후 no-op)
+        premarket_results = self.check_premarket_fills()
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        active_items = self._db.get_active_watchlist(today)
+
+        if not active_items:
+            return premarket_results if premarket_results else []
+
+        executions = list(premarket_results)
+
+        for item in active_items:
+            stock_code = item["stock_code"]
+            stock_name = item["stock_name"]
+            status = item["status"]
+
+            if status != "PENDING":
+                continue
+
+            # 현재가 조회
+            current_price = self.get_current_price(stock_code)
+            if current_price <= 0:
+                continue
+
+            signal = self._check_entry_condition(item, current_price)
+            if signal == "ENTER":
+                # 재시도 제한: 동일 종목 연속 실패 시 더 이상 시도하지 않음
+                fail_key = stock_code
+                fail_count = self._order_fail_count.get(fail_key, 0)
+                if fail_count >= self._MAX_ORDER_RETRIES:
+                    logger.warning(
+                        "[워치리스트] %s 주문 %d회 연속 실패 → 오늘 재시도 중단",
+                        stock_name, fail_count,
+                    )
+                    self._db.update_watchlist_status(today, stock_code, "FAILED")
+                    continue
+
+                qty = self._calc_quantity(item)
+                if qty <= 0:
+                    continue
+
+                trade = {
+                    "stock_code": stock_code,
+                    "stock_name": stock_name,
+                    "action": item["action"],
+                    "target_price": item["entry_price"],
+                    "quantity": qty,
+                }
+
+                execution = self._execute_single_trade(trade, phase="장중진입")
+                executions.append(execution)
+
+                if execution.get("status") not in ("FAILED", "GAP_REJECTED"):
+                    self._order_fail_count.pop(fail_key, None)
+                    with self._db.transaction():
+                        if item["action"] == "BUY":
+                            self._update_portfolio_after_buy(trade, filled_price=execution.get("price", 0))
+                        elif item["action"] == "SELL":
+                            self._update_portfolio_after_sell({"stock_code": stock_code, "quantity": qty})
+                        self._db.update_watchlist_status(today, stock_code, "FILLED")
+                else:
+                    self._order_fail_count[fail_key] = fail_count + 1
+                    logger.warning(
+                        "[워치리스트] %s 주문 실패 (%d/%d)",
+                        stock_name, fail_count + 1, self._MAX_ORDER_RETRIES,
+                    )
+
+            elif signal == "CANCEL":
+                logger.info("[워치리스트] %s 진입 취소 (cancel_below 이탈)", stock_name)
+                self._db.update_watchlist_status(today, stock_code, "CANCELLED")
+
+        if executions:
+            entry_summary = f"장중 진입: {len(executions)}건"
+            self._db.save_agent_report(
+                agent_name=self.name,
+                report_type="WatchlistEntry",
+                content=entry_summary,
+                summary=entry_summary,
+            )
+
+        return executions
+
+    # ================================================================
+    # 장중 재진입 밴드 재산정
+    # ================================================================
+
+    def _recalculate_entry_band(self, today: str, stock_code: str, stock_name: str):
+        """동시호가 미체결/부분체결 시 현재가 기준으로 entry_price, chase_limit, cancel_below 갱신"""
+        try:
+            current_price = self.get_current_price(stock_code)
+            if current_price <= 0:
+                logger.warning("[밴드 재산정] %s 현재가 조회 실패 — 기존 가격 유지", stock_name)
+                return
+
+            band = self._risk_guard._config.intraday_entry_band_pct
+            new_entry = current_price
+            new_chase = int(current_price * (1 + band))
+            new_cancel = int(current_price * (1 - band))
+
+            self._db.update_watchlist_status(
+                today, stock_code, "PENDING",
+                entry_price=new_entry,
+                chase_limit=new_chase,
+                cancel_below=new_cancel,
+            )
+            logger.info(
+                "[밴드 재산정] %s 장중 전환: entry %s원, chase %s원, cancel %s원 (±%.0f%%)",
+                stock_name, f"{new_entry:,}", f"{new_chase:,}", f"{new_cancel:,}", band * 100,
+            )
+        except Exception as e:
+            logger.error("[밴드 재산정] %s 실패 — 기존 가격 유지: %s", stock_name, e)
+
+    # ================================================================
+    # 진입 조건 판단
+    # ================================================================
+
+    def _check_entry_condition(self, item: dict, current_price: float) -> str:
+        """진입 조건 체크 → ENTER / SKIP / CANCEL
+
+        BUY 조건:
+        - cancel_below 이하 → CANCEL
+        - entry_price 이하 & chase_limit 이상 → ENTER
+        - chase_limit 초과 → SKIP (너무 올랐음)
+        """
+        action = item.get("action", "")
+        entry_price = item.get("entry_price", 0)
+        chase_limit = item.get("chase_limit", entry_price)
+        cancel_below = item.get("cancel_below", 0)
+
+        if action == "BUY":
+            if current_price <= cancel_below:
+                return "CANCEL"
+            if current_price <= chase_limit:
+                return "ENTER"
+            return "SKIP"
+
+        if action == "SELL":
+            return "ENTER"
+
+        return "SKIP"
+
+    # ================================================================
+    # 수량 계산
+    # ================================================================
+
+    _DEFAULT_POSITION_PCT = 0.10
+
+    def _calc_quantity(self, item: dict) -> int:
+        """BUY: position_pct 기반 수량 계산 / SELL: 보유 수량 전량"""
+        action = item.get("action", "")
+        stock_code = item.get("stock_code", "")
+
+        if action == "SELL":
+            try:
+                for h in self._db.get_portfolio():
+                    if h["stock_code"] == stock_code:
+                        return h["quantity"]
+                logger.warning("[수량계산] %s 보유 내역 없음 — 매도 불가", item.get("stock_name", stock_code))
+            except Exception as e:
+                logger.error("[수량계산] %s 보유 조회 실패: %s", item.get("stock_name", stock_code), e)
+            return 0
+
+        position_pct = item.get("position_pct", self._DEFAULT_POSITION_PCT)
+        entry_price = item.get("entry_price", 0)
+
+        if entry_price <= 0:
+            return 0
+
+        summary = self._db.get_daily_summary()
+        total_asset = summary.get("total_asset", 30_000_000) if summary else 30_000_000
+        total_amount = total_asset * position_pct
+        target_qty = max(1, int(total_amount / entry_price))
+
+        # 부분체결 수량 차감 (동시호가에서 이미 체결된 분)
+        already_filled = item.get("first_fill_qty") or 0
+        if already_filled > 0:
+            remaining = target_qty - already_filled
+            if remaining <= 0:
+                logger.info("[수량계산] %s 이미 %d주 체결 — 추가 매수 불필요", item.get("stock_name", ""), already_filled)
+                return 0
+            return remaining
+
+        return target_qty
+
+    def execute_sell(self, trade: dict, phase: str = "") -> dict:
+        """매도 주문 실행 + 포트폴리오 갱신 (외부 호출용)
+
+        _execute_single_trade()는 주문만 실행하고 포트폴리오를 갱신하지 않으므로,
+        재분석 등 외부에서 직접 매도할 때는 이 메서드를 사용한다.
+        """
+        result = self._execute_single_trade(trade, phase=phase)
+        if result.get("status") not in ("FAILED", "GAP_REJECTED", "SKIPPED"):
+            with self._db.transaction():
+                self._update_portfolio_after_sell({
+                    "stock_code": trade["stock_code"],
+                    "quantity": trade.get("quantity", 0),
+                })
+        return result
+
+    def get_current_price(self, stock_code: str) -> float:
+        """현재가 조회 (KIS 직접 조회만 사용, yfinance fallback은 무시)"""
+        if not self._kis:
+            return 0
+        try:
+            quote = self._kis.get_current_price(stock_code)
+            # yfinance fallback 가격은 장중 매매 판단에 부정확 → 스킵
+            if quote.get("_source") == "yfinance":
+                logger.warning("[매매] %s KIS 실패 → yfinance 가격 무시 (다음 사이클 재시도)", stock_code)
+                return 0
+            return quote.get("price", 0)
+        except Exception as e:
+            logger.warning("[매매] 현재가 조회 실패 (%s): %s", stock_code, e)
+            return 0
+
+    # ================================================================
+    # 주문 실행 (기존 유지)
+    # ================================================================
+
+    def _check_price_gap(
+        self, stock_code: str, stock_name: str, action: str, target_price: float,
+    ) -> dict:
+        """주문 전 현재가를 확인하고 목표가 대비 갭이 허용 범위 내인지 검증
+
+        BUY: 현재가가 목표가 대비 ±5% 이상 괴리 시 거부
+        SELL: 갭 검증 면제 (손절/익절은 즉시 실행되어야 함)
+        """
+        if not self._kis or target_price <= 0:
+            return {"passed": True, "reason": "검증 불가 (API 없음 또는 목표가 0)"}
+
+        try:
+            quote = self._kis.get_current_price(stock_code)
+            current_price = quote.get("price", 0)
+            if current_price <= 0:
+                logger.warning("[매매] 현재가 조회 실패 (%s) - 검증 건너뜀", stock_name)
+                return {"passed": True, "reason": "현재가 조회 실패"}
+        except Exception as e:
+            logger.warning("[매매] 현재가 조회 오류 (%s): %s - 검증 건너뜀", stock_name, e)
+            return {"passed": True, "reason": f"조회 오류: {e}"}
+
+        gap_pct = (current_price - target_price) / target_price
+        max_gap = self._risk_guard._config.max_price_gap_pct
+
+        logger.info(
+            "[매매] 가격 검증 %s: 목표 %s원 → 현재 %s원 (갭 %+.1f%%, 허용 ±%.0f%%)",
+            stock_name, f"{target_price:,.0f}", f"{current_price:,.0f}",
+            gap_pct * 100, max_gap * 100,
+        )
+
+        # SELL은 갭 검증 면제 — 손절/익절은 현재가와 무관하게 즉시 실행
+        if action == "SELL":
+            return {"passed": True, "current_price": current_price}
+
+        if action == "BUY" and abs(gap_pct) > max_gap:
+            return {
+                "passed": False,
+                "current_price": current_price,
+                "reason": (
+                    f"매수 거부: 현재가 {current_price:,.0f}원이 목표가 {target_price:,.0f}원 대비 "
+                    f"{gap_pct:+.1%} 상승 (허용: +{max_gap:.0%})"
+                ),
+            }
+
+        return {"passed": True, "current_price": current_price}
+
+    def _execute_single_trade(self, trade: dict, phase: str = "") -> dict:
+        """단일 종목 주문 실행 (한투 API) — 주문 전 현재가 검증 포함"""
+        stock_code = trade.get("stock_code", "")
+        stock_name = trade.get("stock_name", "")
+        action = trade.get("action", "")
+        target_price = trade.get("target_price", 0)
+        quantity = trade.get("quantity", 0)
+
+        if quantity <= 0:
+            logger.warning("[매매] 수량 0 - 스킵: %s", stock_name)
+            return {"stock_code": stock_code, "status": "SKIPPED", "reason": "수량 0"}
+
+        logger.info(
+            "[매매][%s] %s %s %s주 @ %s원",
+            phase, action, stock_name, quantity, f"{target_price:,.0f}",
+        )
+
+        # 주문 전 현재가 검증 (갭 보호)
+        gap_check = self._check_price_gap(stock_code, stock_name, action, target_price)
+        if not gap_check["passed"]:
+            logger.warning("[매매] 가격 갭 초과 - 주문 취소: %s (%s)", stock_name, gap_check["reason"])
+            rejected = {
+                "stock_code": stock_code,
+                "stock_name": stock_name,
+                "action": action,
+                "price": gap_check.get("current_price", 0),
+                "quantity": quantity,
+                "total_amount": 0,
+                "status": "GAP_REJECTED",
+                "phase": phase,
+                "order_no": "",
+                "message": gap_check["reason"],
+                "executed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            self._db.save_trade_execution(rejected)
+            return rejected
+
+        # 매수 주문 전 가용자금 확인 (P1: 매수 직전에만)
+        order_price = gap_check.get("current_price", target_price)
+        if action == "BUY" and self._kis:
+            try:
+                psbl = self._kis.get_psbl_order(stock_code, int(order_price))
+                max_qty = psbl.get("max_quantity", 0)
+                if max_qty == 0:
+                    logger.warning(
+                        "[매매] 가용자금 없음 → 주문 건너뜀: %s", stock_name,
+                    )
+                    return {
+                        "stock_code": stock_code, "stock_name": stock_name,
+                        "action": action, "price": order_price, "quantity": quantity,
+                        "total_amount": 0, "status": "INSUFFICIENT_FUND",
+                        "phase": phase, "order_no": "",
+                        "message": "매수가능 수량 0주 (가용자금 없음)",
+                        "executed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                if max_qty < quantity:
+                    planned_amount = order_price * quantity
+                    available_amount = order_price * max_qty
+                    if available_amount >= planned_amount * 0.7:
+                        logger.info(
+                            "[매매] 가용자금 부족 → 수량 축소: %s %d주 → %d주",
+                            stock_name, quantity, max_qty,
+                        )
+                        quantity = max_qty
+                    else:
+                        logger.warning(
+                            "[매매] 가용자금 70%% 미만 → 주문 건너뜀: %s (가용 %d주 / 계획 %d주)",
+                            stock_name, max_qty, quantity,
+                        )
+                        return {
+                            "stock_code": stock_code, "stock_name": stock_name,
+                            "action": action, "price": order_price, "quantity": quantity,
+                            "total_amount": 0, "status": "INSUFFICIENT_FUND",
+                            "phase": phase, "order_no": "",
+                            "message": f"가용 {max_qty}주 < 계획 {quantity}주의 70%",
+                            "executed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+            except Exception as e:
+                logger.warning("[매매] 매수가능 조회 실패 → DB 기반 진행: %s", e)
+
+        # 한투 API로 실제 주문 (모의투자는 시장가 미지원 → 현재가 기준 지정가 주문)
+        if self._kis is None:
+            logger.error("[매매] KIS API 미초기화 - 주문 불가: %s", stock_name)
+            order_result = {"success": False, "error": "KIS API 미초기화"}
+        elif action == "BUY":
+            order_result = self._kis.buy_limit_order(stock_code, quantity, order_price)
+        elif action == "SELL":
+            order_result = self._kis.sell_limit_order(stock_code, quantity, order_price)
+        else:
+            order_result = {"success": False, "error": f"알 수 없는 action: {action}"}
+
+        status = "EXECUTED" if order_result.get("success") else "FAILED"
+        error_msg = order_result.get("message") or order_result.get("error", "")
+
+        # 체결가 조회
+        actual_price = target_price
+        if status == "EXECUTED":
+            try:
+                quote = self._kis.get_current_price(stock_code)
+                filled_price = quote.get("price", 0)
+                if filled_price > 0:
+                    actual_price = filled_price
+            except Exception:
+                pass
+
+        execution = {
+            "stock_code": stock_code,
+            "stock_name": stock_name,
+            "action": action,
+            "price": actual_price,
+            "quantity": quantity,
+            "total_amount": actual_price * quantity,
+            "status": status,
+            "phase": phase,
+            "order_no": order_result.get("order_no", ""),
+            "message": error_msg,
+            "executed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+        if status == "FAILED":
+            logger.error("[매매] 주문 실패: %s - %s", stock_name, error_msg)
+
+        self._db.save_trade_execution(execution)
+        return execution
+
+    # ================================================================
+    # 포트폴리오 업데이트 (기존 유지)
+    # ================================================================
+
+    def _update_portfolio_after_buy(self, trade: dict, filled_price: float = 0):
+        """매수 후 포트폴리오 갱신"""
+        price = filled_price if filled_price > 0 else trade.get("target_price", 0)
+        portfolio = self._db.get_portfolio()
+        existing = next(
+            (h for h in portfolio if h.get("stock_code") == trade["stock_code"]),
+            None,
+        )
+
+        if existing:
+            old_qty = existing["quantity"]
+            old_avg = existing["avg_price"]
+            new_qty = old_qty + trade["quantity"]
+            new_avg = (old_avg * old_qty + price * trade["quantity"]) / new_qty if new_qty > 0 else price
+        else:
+            new_qty = trade["quantity"]
+            new_avg = price
+
+        self._db.upsert_portfolio({
+            "stock_code": trade["stock_code"],
+            "stock_name": trade.get("stock_name", ""),
+            "avg_price": new_avg,
+            "quantity": new_qty,
+            "current_price": price,
+        })
+
+    def _update_portfolio_after_sell(self, trade: dict):
+        """매도 후 포트폴리오 갱신"""
+        portfolio = self._db.get_portfolio()
+        existing = next(
+            (h for h in portfolio if h.get("stock_code") == trade["stock_code"]),
+            None,
+        )
+
+        if not existing:
+            return
+
+        remaining = existing["quantity"] - trade.get("quantity", 0)
+        if remaining <= 0:
+            self._db.remove_portfolio(trade["stock_code"])
+        else:
+            self._db.upsert_portfolio({
+                **existing,
+                "quantity": remaining,
+            })
+
+    def collect(self) -> dict:
+        return {}
+
+    def analyze(self, data: dict) -> AgentResult:
+        return AgentResult(
+            agent_name=self.name,
+            success=False,
+            data={},
+            summary="save_watchlist()을 사용해주세요.",
+        )

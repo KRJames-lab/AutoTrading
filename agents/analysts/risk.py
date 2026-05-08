@@ -1,0 +1,641 @@
+"""리스크 에이전트 - 포트폴리오 레벨 리스크 검증 (Opus)
+
+파이프라인 위치:
+  테마 발굴 → 1.8 정량검증 → 포트폴리오 매니저 → [리스크] → 코드로직 → 전략 → 매매
+
+역할:
+  - 포트폴리오 매니저의 결정을 리스크 관점에서 최종 검증
+  - 하드 규칙 (비중, 종목수, 현금) + LLM 판단 (상관관계, 편중, 이벤트)
+  - approved=false면 코드 로직에서 CANCEL 처리
+  - approved=true면 final_decisions를 전략 에이전트에 전달
+"""
+import json
+import logging
+from datetime import datetime
+
+from agents.base import AgentResult, AnalystAgent
+from core.claude_client import ClaudeClient
+from core.database import Database
+from core.sanitizer import sanitize_data_for_prompt
+from config.settings import RiskConfig
+
+logger = logging.getLogger(__name__)
+
+# 시장 레짐별 최소 현금 비중
+REGIME_CASH_PCT = {
+    "상승": 0.15,
+    "횡보": 0.20,
+    "하락": 0.30,
+}
+
+
+def _compute_cash_clip_bounds(
+    anchor: dict | None,
+    today_regime: str,
+    max_change_pct: float,
+    max_change_pct_regime_shift: float,
+) -> tuple[float | None, float | None]:
+    """target_cash_pct 클리핑 허용 범위 (lo, hi) 계산.
+
+    - anchor 없음 / target_cash_pct 키 누락·None·비수치 → (None, None) bypass 신호
+    - 앵커 레짐 != 오늘 레짐 → 앵커 ± max_change_pct_regime_shift
+    - 앵커 레짐 == 오늘 레짐 → 앵커 ± max_change_pct
+    - 결과는 [0.0, 1.0] 으로 클램프
+    """
+    if anchor is None:
+        return (None, None)
+    raw_pct = anchor.get("target_cash_pct")
+    if raw_pct is None:
+        return (None, None)
+    try:
+        base = float(raw_pct)
+    except (TypeError, ValueError):
+        return (None, None)
+    change = (
+        max_change_pct_regime_shift
+        if anchor.get("market_regime") != today_regime
+        else max_change_pct
+    )
+    lo = max(0.0, base - change)
+    hi = min(1.0, base + change)
+    return (lo, hi)
+
+
+def _compute_sell_proceeds(
+    decisions: list[dict],
+    holdings: list[dict] | None,
+    total_asset: float,
+) -> float:
+    """REDUCE/EXIT/SWAP-EXIT 의 매도 수익 합산 (장 시작 전 대비 현금 증가분).
+
+    - REDUCE: `max(0, current_pct - target_pct) * total_asset` (target ≥ current 면 0, Q1)
+      target 이 음수·bool·비숫자면 skip (환각 방어).
+    - EXIT: `current_pct * total_asset` (전량)
+    - SWAP 의 EXIT측 (position_pct 미존재·0 이하·비숫자·bool): 전량 매도
+    - SWAP 의 ADD측 (position_pct 유효 양수): 매도 아님 → skip
+    - holdings 없음(None) / 종목 미보유 / total_asset <= 0: 0 (Q2, Q3)
+    - **이중 계상 방지**: 같은 stock_code 에 여러 매도 결정이 중복될 경우
+      합산 후 보유 금액(`current_pct * total_asset`)으로 cap.
+    """
+    if not holdings or total_asset <= 0:
+        return 0.0
+
+    holdings_by_code: dict[str, float] = {}
+    for h in holdings:
+        code = h.get("stock_code")
+        if not code:
+            continue
+        price = h.get("current_price") or h.get("avg_price") or 0
+        quantity = h.get("quantity") or 0
+        value = price * quantity
+        holdings_by_code[code] = value / total_asset
+
+    sell_by_code: dict[str, float] = {}
+    for d in decisions:
+        dtype = d.get("type")
+        code = d.get("stock_code")
+        if not code:
+            continue
+        current_pct = holdings_by_code.get(code, 0.0)
+        if current_pct <= 0:
+            continue
+
+        contribution = 0.0
+        if dtype == "REDUCE":
+            target = d.get("position_pct")
+            if not isinstance(target, (int, float)) or isinstance(target, bool):
+                continue
+            if target < 0:
+                continue
+            contribution = max(0.0, current_pct - target) * total_asset
+        elif dtype == "EXIT":
+            contribution = current_pct * total_asset
+        elif dtype == "SWAP":
+            position_pct = d.get("position_pct")
+            is_valid_buy_side = (
+                isinstance(position_pct, (int, float))
+                and not isinstance(position_pct, bool)
+                and position_pct > 0
+            )
+            if is_valid_buy_side:
+                continue
+            contribution = current_pct * total_asset
+
+        if contribution > 0:
+            sell_by_code[code] = sell_by_code.get(code, 0.0) + contribution
+
+    sell_total = 0.0
+    for code, amount in sell_by_code.items():
+        current_value = holdings_by_code.get(code, 0.0) * total_asset
+        sell_total += min(amount, current_value)
+
+    return sell_total
+
+
+def _clip_buy_decisions(
+    decisions: list[dict],
+    cash: float,
+    total_asset: float,
+    lo: float | None,
+    hi: float | None,
+    holdings: list[dict] | None = None,
+) -> tuple[list[dict], dict]:
+    """final_decisions 의 BUY(ADD·SWAP-ADD측) position_pct 를 비례 축소하여
+    projected_cash_pct 가 [lo, hi] 범위에 들어오도록 조정.
+
+    상방 초과(현금 과다)는 BUY 자동 증액 금지 → pass-through.
+    하방 초과(현금 부족)는 BUY 비례 축소. 매수 자체가 없으면 축소 불가.
+
+    holdings 를 전달하면 같은 사이클의 REDUCE/EXIT/SWAP-EXIT 매도 수익을
+    `cash` 에 선반영하여 target_buy_total 계산에도 포함함 (Q5 B안).
+
+    반환: (새 decisions 리스트, clip_info)
+      clip_info = {
+        "applied": bool,
+        "reason": "bypass" | "pass_through" | "upper_pass_through" | "lower_clipped" | "lower_no_buy",
+        "original_buy_total": float,
+        "adjusted_buy_total": float,
+        "original_projected_cash_pct": float,
+        "adjusted_projected_cash_pct": float,
+        "scale_factor": float,  # 1.0 = 무변, <1.0 = 축소
+      }
+    """
+    # Q5 B안: 매도 수익을 cash 에 재주입하여 target_buy_total 계산에도 반영
+    cash = cash + _compute_sell_proceeds(decisions, holdings, total_asset)
+
+    # 외부 주입 방어: lo > hi 인 비정상 범위는 bypass
+    if lo is None or hi is None or total_asset <= 0 or lo > hi:
+        return (list(decisions), {
+            "applied": False,
+            "reason": "bypass",
+            "original_buy_total": 0.0,
+            "adjusted_buy_total": 0.0,
+            "original_projected_cash_pct": 0.0,
+            "adjusted_projected_cash_pct": 0.0,
+            "scale_factor": 1.0,
+        })
+
+    buy_total = sum(
+        d["position_pct"] * total_asset
+        for d in decisions
+        if d.get("type") in ("ADD", "SWAP")
+        and isinstance(d.get("position_pct"), (int, float))
+        and not isinstance(d.get("position_pct"), bool)
+        and d["position_pct"] > 0
+    )
+    projected_cash = cash - buy_total
+    projected_cash_pct = projected_cash / total_asset
+
+    base_info = {
+        "original_buy_total": buy_total,
+        "original_projected_cash_pct": projected_cash_pct,
+    }
+
+    if lo <= projected_cash_pct <= hi:
+        return (list(decisions), {
+            **base_info,
+            "applied": False,
+            "reason": "pass_through",
+            "adjusted_buy_total": buy_total,
+            "adjusted_projected_cash_pct": projected_cash_pct,
+            "scale_factor": 1.0,
+        })
+
+    if projected_cash_pct > hi:
+        # 앵커 드리프트 방어: LLM 원본값(projected) 대신 hi 로 캡하여 저장값 안정화.
+        # decisions 는 변경하지 않음 (상방 초과 시 BUY 증액 금지 정책 유지).
+        return (list(decisions), {
+            **base_info,
+            "applied": False,
+            "reason": "upper_pass_through",
+            "adjusted_buy_total": buy_total,
+            "adjusted_projected_cash_pct": hi,
+            "scale_factor": 1.0,
+        })
+
+    if buy_total <= 0:
+        return (list(decisions), {
+            **base_info,
+            "applied": False,
+            "reason": "lower_no_buy",
+            "adjusted_buy_total": 0.0,
+            "adjusted_projected_cash_pct": projected_cash_pct,
+            "scale_factor": 1.0,
+        })
+
+    target_buy_total = max(0.0, cash - lo * total_asset)
+    k = target_buy_total / buy_total
+    adjusted = [
+        {**d, "position_pct": d["position_pct"] * k}
+        if (d.get("type") in ("ADD", "SWAP")
+            and isinstance(d.get("position_pct"), (int, float))
+            and not isinstance(d.get("position_pct"), bool)
+            and d["position_pct"] > 0)
+        else d
+        for d in decisions
+    ]
+    adjusted_buy_total = buy_total * k
+    adjusted_cash_pct = (cash - adjusted_buy_total) / total_asset
+
+    return (adjusted, {
+        **base_info,
+        "applied": True,
+        "reason": "lower_clipped",
+        "adjusted_buy_total": adjusted_buy_total,
+        "adjusted_projected_cash_pct": adjusted_cash_pct,
+        "scale_factor": k,
+    })
+
+
+class RiskAgent(AnalystAgent):
+    """포트폴리오 레벨 리스크 검증 — 최종 관문"""
+
+    def __init__(
+        self,
+        claude: ClaudeClient,
+        db: Database,
+        risk_config: RiskConfig,
+        model: str = "opus",
+    ):
+        super().__init__(claude, db, model)
+        self._risk_config = risk_config
+
+    @property
+    def name(self) -> str:
+        return "리스크 에이전트"
+
+    @property
+    def role_prompt(self) -> str:
+        rc = self._risk_config
+        return (
+            "너는 리스크 관리 전문가야. 포트폴리오 매니저의 결정을 "
+            "리스크 관점에서 최종 검증하는 것이 너의 역할이다.\n\n"
+
+            "## 하드 규칙 (무조건 적용)\n"
+            f"1. 1종목 최대 비중: {rc.max_position_pct:.0%}\n"
+            f"2. 최대 보유 종목 수: {rc.max_holdings}개\n"
+            "3. 최소 현금 비중 (시장 레짐별):\n"
+            "   - 상승장: 15%\n"
+            "   - 횡보장: 20%\n"
+            "   - 하락장: 30%\n"
+            "   → 포트폴리오 매니저가 전달한 market_regime에 따라 적용\n\n"
+
+            "## LLM 판단 항목\n"
+            "4. **테마 상관관계**: 복수 테마가 같은 매크로 리스크에 동시 노출되는지\n"
+            "   (예: 반도체+AI → 둘 다 미중 갈등에 피격 가능)\n"
+            "5. **섹터 편중**: 한 섹터에 50% 이상 집중되지 않았는지\n"
+            "   (섹터 ETF 데이터로 섹터 분류 참고)\n"
+            "6. **시장 레짐 연동**: 레짐에 따라 현금 비중 기준을 조절하고,\n"
+            "   하락장에서 과도한 신규 편입이 없는지 검증\n"
+            "7. **이벤트 리스크**: 오늘 예정된 대형 이벤트(FOMC, 실적 등)가\n"
+            "   보유 테마/종목에 미칠 수 있는 잠재적 영향을 평가하고,\n"
+            "   중기 보유 관점에서 사전 대응이 필요한 경우에만 비중 조정을 제안\n\n"
+
+            "## 조정 방식\n"
+            "- 하드 규칙 위반 시: 비중을 직접 조정해서 규칙 내로 맞춤\n"
+            "- LLM 판단 위험 시: severity를 매기고, HIGH 이상이면 비중 조정\n"
+            "- 조정한 결과를 final_decisions에 반영\n\n"
+
+            "## 출력 JSON 형식\n"
+            "```json\n"
+            "{\n"
+            '  "approved": true/false,\n'
+            '  "risk_score": 1~10,\n'
+            '  "risk_factors": [\n'
+            "    {\n"
+            '      "category": "테마 상관관계 / 섹터 편중 / 시장 레짐 / 이벤트 리스크 / 하드 규칙 위반",\n'
+            '      "severity": "CRITICAL / HIGH / MEDIUM / LOW",\n'
+            '      "description": "리스크 설명",\n'
+            '      "mitigation": "조정 내용 (있으면)"\n'
+            "    }\n"
+            "  ],\n"
+            '  "adjustments": [\n'
+            "    {\n"
+            '      "stock_code": "종목코드",\n'
+            '      "original_pct": 0.25,\n'
+            '      "adjusted_pct": 0.20,\n'
+            '      "reason": "조정 사유"\n'
+            "    }\n"
+            "  ],\n"
+            '  "final_decisions": [\n'
+            "    {\n"
+            '      "type": "ADD / EXIT / HOLD / REDUCE / SWAP",\n'
+            '      "stock_code": "종목코드",\n'
+            '      "stock_name": "종목명",\n'
+            '      "position_pct": 0.20,\n'
+            '      "action": "BUY / SELL / NONE"\n'
+            "    }\n"
+            "  ]\n"
+            "}\n"
+            "```\n\n"
+            "제약:\n"
+            "- approved=false는 CRITICAL 리스크가 조정으로도 해결 불가능한 경우에만\n"
+            "- 대부분의 경우 비중 조정으로 approved=true를 유지\n"
+            "- final_decisions에는 조정이 반영된 최종 결정만 포함\n"
+            "- HOLD 종목도 final_decisions에 포함 (action: NONE)"
+        )
+
+    def run_with_portfolio(self, portfolio_decision: AgentResult, sector_etf_data: dict | None = None) -> AgentResult:
+        """포트폴리오 매니저 결과를 입력으로 리스크 검증"""
+        self._claude.set_caller(self.name)
+
+        if not portfolio_decision.success:
+            return AgentResult(
+                agent_name=self.name,
+                success=False,
+                data={},
+                summary="포트폴리오 결정이 실패해서 리스크 검증 불가",
+            )
+
+        # DB에서 독립적으로 데이터 조회
+        portfolio = self._db.get_portfolio()
+        rc = self._risk_config
+        summary_db = self._db.get_daily_summary()
+        total_asset = (summary_db or {}).get("total_asset", rc.initial_capital)
+        cash = (summary_db or {}).get("cash", rc.initial_capital)
+
+        # 현재 보유 비중 계산
+        holding_count = len(portfolio)
+        holding_pcts = {}
+        for h in portfolio:
+            val = (h.get("current_price") or h.get("avg_price", 0)) * h.get(
+                "quantity", 0
+            )
+            if total_asset > 0:
+                holding_pcts[h.get("stock_name", "?")] = val / total_asset
+
+        # 시장 레짐에 따른 현금 비중 기준 (LLM 출력 sanitize)
+        pm_data = sanitize_data_for_prompt(portfolio_decision.data)
+        market_regime = pm_data.get("market_regime", "횡보")
+        min_cash_pct = REGIME_CASH_PCT.get(market_regime, 0.20)
+
+        # 현금 비중 계산
+        cash_pct_text = f"{cash / total_asset:.0%}" if total_asset > 0 else "N/A"
+
+        # 일일 현금 변화 한도 (클리핑 앵커 조회)
+        today = datetime.now().strftime("%Y-%m-%d")
+        cash_anchor = self._db.get_last_target_cash_anchor(
+            today, max_age_days=rc.cash_anchor_max_age_days,
+        )
+        clip_lo, clip_hi = _compute_cash_clip_bounds(
+            anchor=cash_anchor,
+            today_regime=market_regime,
+            max_change_pct=rc.max_daily_cash_change_pct,
+            max_change_pct_regime_shift=rc.max_daily_cash_change_pct_regime_shift,
+        )
+
+        # 매수 예상 금액 합산 (LLM 출력 타입 방어)
+        # _clip_buy_decisions 의 집계와 필터를 동일하게 유지해, 프롬프트에 표시되는
+        # "매수 후 예상 현금 비중" 과 실제 클리핑 기준이 일치하도록 한다.
+        # (이전에는 0.30 상한 필터가 추가돼 있어서 한도 초과 결정이 프롬프트에만
+        #  빠져 있었고, 그 결과 LLM 이 실제보다 현금 여유가 많다고 오해할 수 있었음)
+        decisions = pm_data.get("decisions", [])
+        buy_total = sum(
+            d["position_pct"] * total_asset
+            for d in decisions
+            if d.get("type") in ("ADD", "SWAP")
+            and isinstance(d.get("position_pct"), (int, float))
+            and not isinstance(d.get("position_pct"), bool)
+            and d["position_pct"] > 0
+        )
+        post_buy_cash = cash - buy_total
+        post_buy_cash_pct = (
+            f"{post_buy_cash / total_asset:.0%}" if total_asset > 0 else "N/A"
+        )
+
+        # 섹터 ETF 데이터 (섹터 편중 판단용)
+        sector_text = "섹터 ETF 데이터 없음"
+        if sector_etf_data is None:
+            sector_etf_raw = self._db.get_state("sector_etf_data")
+            if sector_etf_raw:
+                try:
+                    sector_etf_data = json.loads(sector_etf_raw)
+                except (json.JSONDecodeError, TypeError):
+                    sector_etf_data = {}
+        if sector_etf_data:
+            # 관련 섹터만 추출: 결정/보유 테마 키워드 매칭 + 상위 3개
+            relevant_codes = set()
+            keywords = set()
+            for d in decisions:
+                for field in ("theme_name", "stock_name", "reason"):
+                    val = d.get(field, "")
+                    if val:
+                        keywords.add(val)
+            for h in portfolio:
+                keywords.add(h.get("stock_name", ""))
+            for code, info in sector_etf_data.items():
+                name = info.get("name", "")
+                if name and any(name in kw for kw in keywords):
+                    relevant_codes.add(code)
+            # 상위 3개 (시장 전체 맥락용)
+            top3 = sorted(
+                sector_etf_data.items(),
+                key=lambda x: x[1].get("30d_return", 0),
+                reverse=True,
+            )[:3]
+            for code, _ in top3:
+                relevant_codes.add(code)
+
+            sector_lines = [
+                f"- {info.get('name', code)}: "
+                f"30d {info.get('30d_return', 0):+.1%}, "
+                f"모멘텀 {info.get('momentum', '?')}"
+                for code, info in sector_etf_data.items()
+                if code in relevant_codes
+            ]
+            sector_text = "\n".join(sector_lines)
+
+        # 오늘 예정 이벤트
+        events_section = ""
+        events_raw = self._db.get_state("today_events")
+        if events_raw and events_raw.strip():
+            try:
+                today_events = json.loads(events_raw)
+                if today_events:
+                    elines = []
+                    for e in today_events:
+                        sectors_val = e.get("affected_sectors", [])
+                        sectors = (
+                            ", ".join(sectors_val)
+                            if isinstance(sectors_val, list)
+                            else str(sectors_val)
+                        )
+                        elines.append(
+                            f"- [{e.get('predicted_impact', '?')}] "
+                            f"{e.get('time', '?')} {e.get('title', '?')} | "
+                            f"영향 섹터: {sectors}"
+                        )
+                    events_section = (
+                        f"\n=== 오늘 예정 이벤트 ({len(today_events)}건) ===\n"
+                        + "\n".join(elines)
+                    )
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        # 일일 한도 프롬프트 섹션
+        if clip_lo is not None and clip_hi is not None and cash_anchor is not None:
+            regime_shifted = cash_anchor["market_regime"] != market_regime
+            clip_section = (
+                f"\n=== 일일 현금 변화 한도 ===\n"
+                f"앵커: {cash_anchor['target_cash_pct']:.0%} "
+                f"({cash_anchor['date']}, 레짐 {cash_anchor['market_regime']})\n"
+                f"오늘 허용 범위: {clip_lo:.0%} ~ {clip_hi:.0%} "
+                f"({'레짐 전환 완화 ±{:.0%}'.format(rc.max_daily_cash_change_pct_regime_shift) if regime_shifted else '±{:.0%}'.format(rc.max_daily_cash_change_pct)})\n"
+                f"제약: final_decisions 집행 후 현금 비중이 이 범위에 들어와야 함. "
+                f"초과 시 BUY(ADD/SWAP-ADD측) 비중을 조정하라\n"
+            )
+        else:
+            clip_section = (
+                "\n=== 일일 현금 변화 한도 ===\n"
+                f"(앵커 없음 또는 {rc.cash_anchor_max_age_days}일 초과 → 한도 미적용)\n"
+            )
+
+        prompt = (
+            f"=== 포트폴리오 매니저 결정 ===\n"
+            f"{json.dumps(pm_data, ensure_ascii=False, indent=2)}\n\n"
+            f"=== 현재 포트폴리오 ===\n"
+            f"{json.dumps(portfolio, ensure_ascii=False, indent=2)}\n\n"
+            f"=== 합산 검증 ===\n"
+            f"현금 비중: {cash_pct_text}\n"
+            f"현재 보유: {holding_count}종목 (한도 {rc.max_holdings}개)\n"
+            f"현재 보유 비중: "
+            f"{', '.join(f'{n} {p:.0%}' for n, p in holding_pcts.items()) or '없음'}\n"
+            f"매수 후 예상 현금 비중: {post_buy_cash_pct}\n"
+            f"시장 레짐: {market_regime} → 최소 현금 비중: {min_cash_pct:.0%}\n"
+            f"{clip_section}"
+            f"\n=== 섹터 ETF 모멘텀 ===\n{sector_text}\n"
+            f"{events_section}\n\n"
+            "위 데이터를 기반으로 리스크 검증을 수행해:\n"
+            f"1. 하드 규칙 (비중 {rc.max_position_pct:.0%}, 종목수 {rc.max_holdings}개, 현금 비중) 위반 여부 확인\n"
+            "2. 테마 간 상관관계 (동일 매크로 리스크 노출) 분석\n"
+            "3. 섹터 편중 (50% 한도) 확인\n"
+            "4. 이벤트 리스크 평가\n"
+            "5. 일일 현금 변화 한도 위반 여부 확인 (위 섹션 참조)\n"
+            "6. 위반/위험 시 비중을 조정해서 final_decisions 생성"
+        )
+
+        response = self._claude.ask_json(
+            prompt=prompt,
+            model=self._model,
+            system_prompt=self.role_prompt,
+            required_fields=["approved", "risk_score", "final_decisions"],
+        )
+
+        if "error" in response:
+            return AgentResult(
+                agent_name=self.name,
+                success=False,
+                data=response,
+                summary=f"리스크 검증 실패: {response.get('error')}",
+            )
+
+        risk_factors = response.get("risk_factors", [])
+        adjustments = response.get("adjustments", [])
+        approved = response.get("approved", False)
+        score = response.get("risk_score", "?")
+
+        # 결정적 클리핑 재검증: LLM 응답의 final_decisions 를 한도 내로 조정
+        # holdings 를 전달해 REDUCE/EXIT/SWAP-EXIT 매도 수익을 cash 에 선반영 (Q5 B안)
+        final_decisions_raw = response.get("final_decisions", [])
+        final_decisions, clip_info = _clip_buy_decisions(
+            decisions=final_decisions_raw,
+            cash=cash,
+            total_asset=total_asset,
+            lo=clip_lo,
+            hi=clip_hi,
+            holdings=portfolio,
+        )
+        response["final_decisions"] = final_decisions
+
+        # 클리핑 이벤트 로깅
+        if clip_info["applied"]:
+            try:
+                self._db.save_agent_report(
+                    agent_name=self.name,
+                    report_type="CashClip",
+                    content=json.dumps({
+                        "date": today,
+                        "anchor": cash_anchor,
+                        "today_regime": market_regime,
+                        "bounds": {"lo": clip_lo, "hi": clip_hi},
+                        "regime_shifted": cash_anchor is not None
+                            and cash_anchor["market_regime"] != market_regime,
+                        "clip_info": clip_info,
+                    }, ensure_ascii=False),
+                    summary=(
+                        f"[CashClip] {clip_info['reason']} | "
+                        f"원 현금비중 {clip_info['original_projected_cash_pct']:.1%} → "
+                        f"조정 후 {clip_info['adjusted_projected_cash_pct']:.1%} "
+                        f"(허용 {clip_lo:.0%}~{clip_hi:.0%}, 축소율 {clip_info['scale_factor']:.3f})"
+                    ),
+                )
+            except Exception as e:
+                logger.warning("[%s] CashClip 로그 저장 실패: %s", self.name, e)
+
+        # 당일 확정 target_cash_pct 를 앵커로 저장 (내일 참조용)
+        # bypass / lower_no_buy 경로는 신뢰할 수 있는 기준점이 아니고,
+        # approved=False 는 비정상 결정이므로 저장하지 않는다.
+        # (저장 시 다음날 [0%, 10%] 제약이 고착되어 매수가 사실상 봉쇄됨)
+        skip_reasons = ("bypass", "lower_no_buy")
+        if approved and total_asset > 0 and clip_info["reason"] not in skip_reasons:
+            try:
+                self._db.save_target_cash_anchor(
+                    date=today,
+                    target_cash_pct=clip_info["adjusted_projected_cash_pct"],
+                    market_regime=market_regime,
+                )
+            except Exception as e:
+                logger.warning("[%s] 앵커 저장 실패: %s", self.name, e)
+
+        # severity 별 카운트
+        severity_counts = {}
+        for rf in risk_factors:
+            sev = rf.get("severity", "?")
+            severity_counts[sev] = severity_counts.get(sev, 0) + 1
+        severity_text = ", ".join(f"{k}:{v}" for k, v in severity_counts.items())
+
+        clip_summary_tag = (
+            f" | 클리핑 {clip_info['reason']}({clip_info['scale_factor']:.2f})"
+            if clip_info["applied"] else ""
+        )
+        summary = (
+            f"승인: {'O' if approved else 'X'} | "
+            f"리스크 점수: {score}/10 | "
+            f"리스크 요인: {len(risk_factors)}건 ({severity_text}) | "
+            f"조정: {len(adjustments)}건"
+            f"{clip_summary_tag}"
+        )
+
+        try:
+            self._db.save_agent_report(
+                agent_name=self.name,
+                report_type="RiskCheck",
+                content=summary,
+                summary=summary,
+            )
+        except Exception as e:
+            logger.warning("[%s] 보고서 저장 실패: %s", self.name, e)
+
+        # market_regime을 통과시켜 전략 에이전트가 참조할 수 있도록
+        response_with_regime = {**response, "market_regime": market_regime}
+
+        return AgentResult(
+            agent_name=self.name,
+            success=True,
+            data=response_with_regime,
+            summary=summary,
+            executive_summary=summary,
+        )
+
+    def collect(self) -> dict:
+        """AnalystAgent 인터페이스 충족"""
+        return {}
+
+    def analyze(self, data: dict) -> AgentResult:
+        """직접 사용하지 않음 - run_with_portfolio 사용"""
+        return AgentResult(
+            agent_name=self.name,
+            success=False,
+            data={},
+            summary="run_with_portfolio()를 사용해주세요.",
+        )

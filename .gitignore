@@ -1,0 +1,64 @@
+# Environment
+.env
+*.env.local
+
+# API Keys
+API_Keys/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Data (DB 본체 + 백업/저널 파일 모두 제외)
+data/*.db
+data/*.db-*
+data/*.backup_*
+data/*.sqlite
+data/*backup*
+
+# Reports (전체 제외 — html 산출물 + StockAnalysis 데이터 + Archive 모두)
+reports/
+
+# Logs
+logs/*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# MCP (로컬 경로 포함)
+.mcp.json
+.playwright-mcp/
+
+# Python 캐시 / 타입체커 / 린터 / 커버리지
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# OS 메타 파일
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 임시 스크래핑/수집 산출물 (루트에 남는 것들)
+temp_*.txt
+tmp_*.html
+naver_finsum_*.txt
+*.tmp
+*.bak
+
+# 일회성 산출물 이미지
+*.png
+
+# Research 산출물 (코드와 분리)
+RESEARCH/

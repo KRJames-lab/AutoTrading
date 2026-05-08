@@ -1,0 +1,123 @@
+"""감사 추적 (Audit Trail) - LLM 호출 전량 기록
+
+모든 LLM 호출의 입력 프롬프트, 출력 응답, 모델, 소요시간을 저장한다.
+사후 분석, 환각 추적, 전략 개선에 활용한다.
+"""
+import json
+import logging
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+
+class AuditLogger:
+    """LLM 호출 감사 로그"""
+
+    def __init__(self, db_path: str):
+        self._db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._init_table()
+
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(self._db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_table(self):
+        with self._connect() as conn:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    system_prompt TEXT,
+                    user_prompt TEXT NOT NULL,
+                    response TEXT NOT NULL,
+                    success INTEGER NOT NULL,
+                    duration_ms INTEGER,
+                    error TEXT,
+                    metadata TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_audit_timestamp
+                    ON audit_log(timestamp);
+                CREATE INDEX IF NOT EXISTS idx_audit_agent
+                    ON audit_log(agent_name);
+            """)
+
+    def log(
+        self,
+        agent_name: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        response: str,
+        success: bool,
+        duration_ms: int = 0,
+        error: str = "",
+        metadata: dict | None = None,
+    ) -> int:
+        """LLM 호출 기록"""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """INSERT INTO audit_log
+                   (timestamp, agent_name, model, system_prompt, user_prompt,
+                    response, success, duration_ms, error, metadata)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    agent_name,
+                    model,
+                    system_prompt,
+                    user_prompt[:10000],  # 프롬프트 길이 제한
+                    response[:10000],
+                    1 if success else 0,
+                    duration_ms,
+                    error,
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                ),
+            )
+            return cursor.lastrowid
+
+    def get_agent_logs(self, agent_name: str, date: str | None = None, limit: int = 20) -> list[dict]:
+        """특정 에이전트의 최근 호출 기록"""
+        target_date = date or datetime.now().strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM audit_log
+                   WHERE agent_name = ? AND date(timestamp) = ?
+                   ORDER BY timestamp DESC LIMIT ?""",
+                (agent_name, target_date, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def get_daily_stats(self, date: str | None = None) -> dict:
+        """일일 호출 통계"""
+        target_date = date or datetime.now().strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT
+                       COUNT(*) as total_calls,
+                       SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) as success_calls,
+                       AVG(duration_ms) as avg_duration_ms,
+                       COUNT(DISTINCT agent_name) as unique_agents
+                   FROM audit_log
+                   WHERE date(timestamp) = ?""",
+                (target_date,),
+            ).fetchone()
+            return dict(row) if row else {}

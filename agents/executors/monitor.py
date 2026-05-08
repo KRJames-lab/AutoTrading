@@ -1,0 +1,536 @@
+"""모니터링 에이전트 - 보유 종목 감시 + 워치리스트 진입 + DART 공시 대응"""
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+
+from agents.base import AgentResult, BaseAgent
+from core.claude_client import ClaudeClient
+from core.database import Database
+from core.risk_guard import RiskGuard
+from config.settings import RiskConfig
+from services.kis_api import KISApiService
+
+logger = logging.getLogger(__name__)
+
+# 매도 실패 쿨다운: 같은 종목 재시도까지 최소 대기 사이클 수
+SELL_RETRY_COOLDOWN = 3  # 5분 x 3 = 15분
+SELL_SUBMITTED_COOLDOWN = 72  # 5분 x 72 = 6시간 (장 마감까지 재처리 방지)
+
+
+def _normalize_tick_price(price: int, round_down: bool = True) -> int:
+    """KRX 호가 단위에 맞춰 가격 정규화 (매도 시 round_down=True)"""
+    tick_table = [
+        (500_000, 1000),
+        (200_000, 500),
+        (50_000,  100),
+        (20_000,  50),
+        (5_000,   10),
+        (2_000,   5),
+        (0,       1),
+    ]
+    for threshold, tick in tick_table:
+        if price >= threshold:
+            if round_down:
+                return (price // tick) * tick
+            return -(-price // tick) * tick  # ceil
+    return price
+
+# DART 긴급 키워드 (즉시 매도)
+DART_URGENT_KEYWORDS = [
+    "상장폐지", "관리종목", "횡령", "배임", "분식회계",
+    "감사의견거절", "감사의견한정", "투자주의", "투자경고",
+    "파산", "회생", "부도",
+]
+
+# DART 주의 키워드 (Claude 1회 분석 후 판단)
+DART_CAUTION_KEYWORDS = [
+    "유상증자", "무상감자", "합병", "분할", "자사주처분",
+    "대표이사변경", "최대주주변경", "전환사채", "신주인수권",
+    "소송", "조사", "과징금",
+]
+
+
+class MonitorAgent(BaseAgent):
+    """장중 3가지 감시: 보유 종목 + 워치리스트 진입 + DART 공시"""
+
+    def __init__(
+        self,
+        claude: ClaudeClient,
+        db: Database,
+        risk_config: RiskConfig,
+        risk_guard: RiskGuard,
+        model: str = "sonnet",
+    ):
+        super().__init__(claude, db, model)
+        self._risk_config = risk_config
+        self._risk_guard = risk_guard
+        try:
+            self._kis = KISApiService.get_instance()
+        except ValueError as e:
+            logger.error("[모니터링] KIS API 초기화 실패: %s", e)
+            self._kis = None
+        self._sell_cooldowns: dict[str, int] = {}
+        # DART: 이미 처리한 공시 접수번호 (같은 공시 반복 처리 방지)
+        self._processed_disclosures: set[str] = set()
+        # P2 API 호출 주기 카운터 (3사이클=15분마다 P2 데이터 갱신)
+        self._cycle_count = 0
+
+    @property
+    def name(self) -> str:
+        return "모니터링 에이전트"
+
+    @property
+    def role_prompt(self) -> str:
+        return "장중 모니터링 에이전트 - 가격 감시, 워치리스트 진입, 공시 대응"
+
+    def check(self, trading_agent=None) -> AgentResult:
+        """현재 포트폴리오 상태 체크 + 워치리스트 진입 + DART 공시"""
+        self._cycle_count += 1
+        # P2 API(분봉/체결/시간대별)는 3사이클(15분)마다 호출
+        # TODO: VI/분봉/체결 API 추가 시 아래 플래그로 호출 분기
+        self._include_p2 = (self._cycle_count % 3 == 0)
+
+        # 장 시작 첫 사이클: 전날 잔여 쿨다운 초기화 (장 종료 후 잔류 방지)
+        if self._cycle_count == 1 and self._sell_cooldowns:
+            logger.info("[모니터링] 장 시작 — 전날 쿨다운 %d건 초기화", len(self._sell_cooldowns))
+            self._sell_cooldowns.clear()
+
+        now = datetime.now()
+        market_open = now.replace(hour=9, minute=0, second=0)
+        market_close = now.replace(hour=15, minute=30, second=0)
+
+        if not (market_open <= now <= market_close):
+            return AgentResult(
+                agent_name=self.name,
+                success=True,
+                data={"status": "MARKET_CLOSED"},
+                summary="장 시간이 아닙니다.",
+            )
+
+        # 서킷 브레이커 체크 (코드 강제)
+        cb = self._risk_guard.check_circuit_breaker()
+        if cb["hard_stop"]:
+            logger.critical("[서킷 브레이커] %s", cb["reason"])
+            sell_results = self._emergency_liquidate()
+            return AgentResult(
+                agent_name=self.name,
+                success=True,
+                data={"status": "CIRCUIT_BREAKER", "liquidation": sell_results},
+                summary=f"서킷 브레이커 발동 - 전 포지션 청산 {len(sell_results)}건",
+            )
+
+        # ① 보유 종목: 손절/익절/트레일링 + 종목별 목표가
+        alerts, sell_orders = self._check_holdings()
+
+        # ② 워치리스트: 진입 조건 체크 (trading_agent 필요)
+        watchlist_entries = []
+        if trading_agent:
+            watchlist_entries = trading_agent.check_watchlist_entry()
+
+        # ③ DART 공시 체크
+        dart_actions = self._check_dart_disclosures()
+
+        # 결과 요약
+        summary_parts = []
+        portfolio = self._db.get_portfolio()
+        summary_parts.append(f"모니터링: {len(portfolio)}종목")
+        if alerts:
+            summary_parts.append(f"알림: {len(alerts)}건")
+        if sell_orders:
+            summary_parts.append(f"매도: {len(sell_orders)}건")
+        if watchlist_entries:
+            summary_parts.append(f"워치리스트 진입: {len(watchlist_entries)}건")
+        if dart_actions:
+            summary_parts.append(f"공시 대응: {len(dart_actions)}건")
+
+        summary = " | ".join(summary_parts)
+
+        if sell_orders or dart_actions:
+            self._db.save_agent_report(
+                agent_name=self.name,
+                report_type="AutoSell",
+                content=summary,
+                summary=summary,
+            )
+
+        return AgentResult(
+            agent_name=self.name,
+            success=True,
+            data={
+                "portfolio": portfolio,
+                "alerts": alerts,
+                "sell_orders": sell_orders,
+                "watchlist_entries": watchlist_entries,
+                "dart_actions": dart_actions,
+            },
+            summary=summary,
+        )
+
+    # ================================================================
+    # ① 보유 종목 감시
+    # ================================================================
+
+    def _check_holdings(self) -> tuple[list[dict], list[dict]]:
+        """보유 종목 현재가 갱신 + 손절/익절/트레일링/종목별 목표가 체크"""
+        portfolio = self._db.get_portfolio()
+        if not portfolio:
+            return [], []
+
+        self._update_current_prices(portfolio)
+        portfolio = self._db.get_portfolio()
+
+        alerts = []
+        sell_orders = []
+
+        # 쿨다운 카운터 감소
+        expired_codes = [
+            code for code, remaining in self._sell_cooldowns.items() if remaining <= 1
+        ]
+        for code in expired_codes:
+            del self._sell_cooldowns[code]
+        for code in self._sell_cooldowns:
+            self._sell_cooldowns[code] -= 1
+
+        today = datetime.now().strftime("%Y-%m-%d")
+
+        for holding in portfolio:
+            stock_code = holding.get("stock_code", "")
+
+            if stock_code in self._sell_cooldowns:
+                continue
+
+            # 기본 손절/익절 체크
+            alert = self._check_holding(holding)
+
+            # 트레일링 스탑 체크
+            if alert is None:
+                alert = self._risk_guard.check_trailing_stop(holding)
+
+            # 종목별 목표가 체크 (워치리스트의 take_profit_price)
+            if alert is None:
+                alert = self._check_per_stock_target(holding, today)
+
+            if alert:
+                alerts.append(alert)
+                sell_result = self._execute_sell(holding, alert)
+                sell_orders.append(sell_result)
+
+                # 매도 성공 시 워치리스트 SOLD 처리 (재매수 차단)
+                if sell_result.get("status") == "EXECUTED":
+                    self._db.update_watchlist_status(today, stock_code, "SOLD")
+                elif sell_result.get("status") == "FAILED":
+                    self._sell_cooldowns[stock_code] = SELL_RETRY_COOLDOWN
+
+        return alerts, sell_orders
+
+    def _check_holding(self, holding: dict) -> dict | None:
+        """개별 종목 손절 체크 (규칙 기반, 익절은 트레일링으로 대체)"""
+        profit_pct = holding.get("profit_pct", 0) or 0
+
+        if profit_pct <= self._risk_config.stop_loss_pct:
+            logger.warning("[손절 트리거] %s: %.1f%%", holding.get("stock_name"), profit_pct * 100)
+            return {
+                "type": "STOP_LOSS",
+                "stock_code": holding.get("stock_code"),
+                "stock_name": holding.get("stock_name"),
+                "profit_pct": profit_pct,
+            }
+
+        return None
+
+    def _check_per_stock_target(self, holding: dict, today: str) -> dict | None:
+        """워치리스트에 설정된 종목별 목표가 체크 (BUY 항목 전용)
+
+        SELL 워치리스트 항목의 매도는 Trading Executor가 담당한다.
+        모니터는 BUY 항목의 take_profit_price / stop_loss_price만 감시한다.
+        """
+        stock_code = holding.get("stock_code", "")
+        current_price = holding.get("current_price", 0)
+        if current_price <= 0:
+            return None
+
+        item = self._db.get_watchlist_item(today, stock_code)
+        if not item:
+            return None
+
+        # SELL 워치리스트는 Executor가 처리 — 모니터가 개입하지 않음
+        if item.get("action") == "SELL":
+            return None
+
+        if item.get("status") == "SOLD":
+            return None
+
+        # 익절은 트레일링 스탑으로 대체 (take_profit_price 미사용)
+
+        sl = item.get("stop_loss_price")
+        if sl and current_price <= sl:
+            logger.warning(
+                "[종목별 손절] %s: 현재가 %s원 <= 손절가 %s원",
+                holding.get("stock_name"), f"{current_price:,.0f}", f"{sl:,.0f}",
+            )
+            return {
+                "type": "PER_STOCK_STOPLOSS",
+                "stock_code": stock_code,
+                "stock_name": holding.get("stock_name"),
+                "current_price": current_price,
+                "stop_loss_price": sl,
+            }
+
+        return None
+
+    # ================================================================
+    # ② DART 공시 체크
+    # ================================================================
+
+    def _check_dart_disclosures(self) -> list[dict]:
+        """보유 종목 관련 DART 공시 체크 → 긴급 매도 or Claude 분석"""
+        portfolio = self._db.get_portfolio()
+        if not portfolio:
+            return []
+
+        try:
+            from services.dart_api import DARTApiService
+            dart = DARTApiService()
+            disclosures = dart.get_recent_disclosures(days=1)
+        except Exception as e:
+            logger.warning("[DART] 공시 조회 실패: %s", e)
+            return []
+
+        if not disclosures:
+            return []
+
+        portfolio_codes = {h.get("stock_code"): h for h in portfolio}
+        actions = []
+
+        for disc in disclosures:
+            stock_code = disc.get("stock_code", "")
+            if stock_code not in portfolio_codes:
+                continue
+
+            # 이미 처리한 공시는 건너뜀
+            rcept_no = disc.get("rcept_no", "")
+            if rcept_no and rcept_no in self._processed_disclosures:
+                continue
+
+            report_nm = disc.get("report_nm", "")
+            holding = portfolio_codes[stock_code]
+
+            # 긴급 키워드 → 즉시 매도
+            if any(kw in report_nm for kw in DART_URGENT_KEYWORDS):
+                logger.critical(
+                    "[DART 긴급] %s - %s → 즉시 매도",
+                    holding.get("stock_name"), report_nm,
+                )
+                alert = {
+                    "type": "DART_URGENT",
+                    "stock_code": stock_code,
+                    "stock_name": holding.get("stock_name"),
+                    "disclosure": report_nm,
+                }
+                sell_result = self._execute_sell(holding, alert)
+                actions.append({**alert, "action": "SELL", "result": sell_result})
+                if rcept_no:
+                    self._processed_disclosures.add(rcept_no)
+                continue
+
+            # 주의 키워드 → Claude 1회 분석 → SELL이면 즉시 매도
+            if any(kw in report_nm for kw in DART_CAUTION_KEYWORDS):
+                logger.warning(
+                    "[DART 주의] %s - %s → Claude 분석 요청",
+                    holding.get("stock_name"), report_nm,
+                )
+                analysis = self._analyze_disclosure_with_claude(holding, disc)
+                action_entry = {
+                    "type": "DART_CAUTION",
+                    "stock_code": stock_code,
+                    "stock_name": holding.get("stock_name"),
+                    "disclosure": report_nm,
+                    "analysis": analysis,
+                }
+
+                if analysis.get("recommendation") == "SELL":
+                    logger.warning(
+                        "[DART 분석→매도] %s - %s (urgency: %s)",
+                        holding.get("stock_name"), analysis.get("reason", "?"),
+                        analysis.get("urgency", "?"),
+                    )
+                    alert = {
+                        "type": "DART_CAUTION_SELL",
+                        "stock_code": stock_code,
+                        "stock_name": holding.get("stock_name"),
+                        "disclosure": report_nm,
+                    }
+                    sell_result = self._execute_sell(holding, alert)
+                    action_entry["action"] = "SELL"
+                    action_entry["result"] = sell_result
+
+                actions.append(action_entry)
+                if rcept_no:
+                    self._processed_disclosures.add(rcept_no)
+
+        return actions
+
+    def _analyze_disclosure_with_claude(self, holding: dict, disclosure: dict) -> dict:
+        """Claude로 공시 영향 1회 분석 → 다음 사이클에서 실행 여부 결정"""
+        stock_name = holding.get("stock_name", "?")
+        report_nm = disclosure.get("report_nm", "")
+
+        market_ctx = self._db.get_state("market_context") or ""
+        prompt = (
+            f"현재 시장: {market_ctx}\n\n"
+            f"보유 종목 '{stock_name}'에 대해 다음 공시가 나왔어:\n"
+            f"공시 제목: {report_nm}\n"
+            f"현재 수익률: {(holding.get('profit_pct', 0) or 0) * 100:.1f}%\n\n"
+            "이 공시가 주가에 미치는 영향을 분석하고, "
+            "매도/보유 중 하나를 추천해줘. JSON으로 응답:\n"
+            '{"recommendation": "SELL/HOLD", "reason": "이유", "urgency": "HIGH/MEDIUM/LOW"}'
+        )
+
+        self._claude.set_caller(self.name)
+        response = self._claude.ask_json(
+            prompt=prompt,
+            model=self._model,
+            system_prompt="너는 한국 주식 공시 분석 전문가야. 보수적으로 판단해.",
+        )
+
+        if "error" in response:
+            logger.error("[DART 분석] Claude 분석 실패: %s", response.get("error"))
+            return {"recommendation": "HOLD", "reason": "분석 실패", "urgency": "LOW"}
+
+        return response
+
+    # ================================================================
+    # 공통 유틸리티
+    # ================================================================
+
+    def _update_current_prices(self, portfolio: list[dict]):
+        """보유 종목 현재가를 병렬로 조회하여 DB 갱신.
+
+        종목별로 스레드를 띄워 동시에 조회하므로, 한 종목이 KIS 500에러로
+        30초 재시도 대기 중이어도 나머지 종목 조회는 그대로 진행된다.
+        yfinance fallback 가격(_source="yfinance")은 DB에 저장하지 않으며,
+        해당 종목의 손절 계산은 다음 사이클에서 KIS가 복구된 후 수행한다.
+        """
+        if self._kis is None:
+            return
+
+        codes = [h.get("stock_code", "") for h in portfolio if h.get("stock_code", "")]
+        if not codes:
+            return
+
+        prices = {}
+        skipped_yfinance = []
+
+        def _fetch(code: str) -> tuple[str, dict]:
+            return code, self._kis.get_current_price(code)
+
+        with ThreadPoolExecutor(max_workers=len(codes)) as executor:
+            futures = {executor.submit(_fetch, code): code for code in codes}
+            for future in as_completed(futures):
+                code = futures[future]
+                try:
+                    _, quote = future.result()
+                    if quote.get("_source") == "yfinance":
+                        # KIS 5분 재시도 후에도 실패 → 손절 계산에 사용 금지
+                        skipped_yfinance.append(code)
+                        continue
+                    price = quote.get("price", 0)
+                    if price > 0:
+                        prices[code] = price
+                except Exception as e:
+                    logger.warning("[모니터링] 현재가 조회 실패 (%s): %s", code, e)
+
+        if skipped_yfinance:
+            logger.warning(
+                "[모니터링] yfinance 가격 무시 (KIS 복구 대기 중): %s — 손절 계산 제외",
+                ", ".join(skipped_yfinance),
+            )
+
+        if prices:
+            self._db.update_portfolio_prices(prices)
+            logger.info("[모니터링] 현재가 갱신: %d종목", len(prices))
+
+    def _execute_sell(self, holding: dict, alert: dict) -> dict:
+        """알림 트리거 시 즉시 매도"""
+        stock_code = holding.get("stock_code", "")
+        stock_name = holding.get("stock_name", "")
+        quantity = holding.get("quantity", 0)
+        current_price = holding.get("current_price", 0)
+
+        logger.warning(
+            "[자동 매도] %s %s %s주 @ %s원 (사유: %s)",
+            alert["type"], stock_name, quantity, current_price, alert["type"],
+        )
+
+        # 긴급 매도도 지정가 사용 (시장가 금지 원칙)
+        # 현재가 -2% 지정가로 체결 확실성 확보
+        sell_price = _normalize_tick_price(int(current_price * 0.98)) if current_price > 0 else 0
+
+        if self._kis is None:
+            order_result = {"success": False, "error": "KIS API 미초기화"}
+        elif sell_price <= 0:
+            order_result = {"success": False, "error": "매도가 산출 불가 (현재가 0)"}
+        else:
+            order_result = self._kis.sell_limit_order(stock_code, quantity, sell_price)
+
+        status = "EXECUTED" if order_result.get("success") else "FAILED"
+
+        execution = {
+            "stock_code": stock_code,
+            "stock_name": stock_name,
+            "action": "SELL",
+            "price": sell_price,
+            "quantity": quantity,
+            "total_amount": sell_price * quantity,
+            "status": status,
+            "trigger": alert["type"],
+            "order_no": order_result.get("order_no", ""),
+            "executed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+        if status == "EXECUTED":
+            # 매도 주문 접수 성공 시 DB 포트폴리오에서 즉시 제거한다.
+            # (save_trade_execution 과 remove_portfolio 를 한 트랜잭션으로 묶어
+            #  매도 기록과 보유 목록 갱신이 원자적으로 반영되도록 한다)
+            # 이전 설계: 잔고 검증 주기에서 반영 → 프로세스 재시작 시 cooldown 소실로
+            # 같은 종목에 중복 매도 주문이 나갈 수 있었음.
+            try:
+                with self._db.transaction():
+                    self._db.save_trade_execution(execution)
+                    self._db.remove_portfolio(stock_code)
+            except Exception as e:
+                logger.error("[자동 매도] 포트폴리오 갱신 트랜잭션 실패: %s — 실행 기록만 저장 시도", e)
+                try:
+                    self._db.save_trade_execution(execution)
+                except Exception as inner_e:
+                    logger.error("[자동 매도] 실행 기록 저장도 실패: %s", inner_e)
+            self._sell_cooldowns[stock_code] = SELL_SUBMITTED_COOLDOWN
+            logger.info("[매도 주문] %s 접수 완료 — 포트폴리오에서 즉시 제거", stock_name)
+        else:
+            # 실패 시 실행 기록만 저장
+            self._db.save_trade_execution(execution)
+
+        return execution
+
+    def _emergency_liquidate(self) -> list[dict]:
+        """서킷 브레이커 발동 시 전 포지션 청산"""
+        portfolio = self._db.get_portfolio()
+        results = []
+
+        for holding in portfolio:
+            alert = {
+                "type": "CIRCUIT_BREAKER",
+                "stock_code": holding.get("stock_code"),
+                "stock_name": holding.get("stock_name"),
+            }
+            result = self._execute_sell(holding, alert)
+            results.append(result)
+
+        logger.critical("[긴급 청산] %d종목 전량 매도", len(results))
+        return results
+
+    def collect(self) -> dict:
+        return {}
+
+    def analyze(self, data: dict) -> AgentResult:
+        return self.check()
