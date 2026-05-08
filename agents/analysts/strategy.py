@@ -112,6 +112,23 @@ class StrategyAgent(AnalystAgent):
                 summary="주문 대상 없음 (전종목 HOLD)",
             )
 
+        # 매니저 의사결정 정보 (type/action/position_pct/sell_target_pct) 를 코드가
+        # stock_code 별 인덱싱해 보존. LLM 환각 변형 차단의 핵심 (V1+V2+V3+V4 정책).
+        manager_meta_by_code: dict[str, dict] = {}
+        for d in actionable:
+            code = d.get("stock_code")
+            if not code:
+                continue
+            dtype = d.get("type")
+            manager_meta_by_code[code] = {
+                "type": dtype,
+                "action": d.get("action"),
+                # BUY 만 매수 비중 의미, SELL 은 0 으로 강제 (워치리스트 합산 영향 없음)
+                "position_pct": d.get("position_pct") if d.get("action") == "BUY" else 0,
+                # REDUCE 만 잔존 목표 비중 의미, EXIT/ADD 는 None
+                "sell_target_pct": d.get("position_pct") if dtype == "REDUCE" else None,
+            }
+
         # 주문 대상 종목 현재가 (파이프라인 캐시 우선, 없으면 재조회)
         if cached_prices:
             prices = {
@@ -149,19 +166,25 @@ class StrategyAgent(AnalystAgent):
         # 시장 지수
         market_ctx = self._db.get_state("market_context") or ""
 
+        # LLM 노출용 actionable: type 키 제거 (의사결정은 코드가 보존, LLM 은 가격만 결정)
+        prompt_actionable = [
+            {k: v for k, v in d.items() if k != "type"}
+            for d in actionable
+        ]
         prompt = (
             f"오늘 날짜: {datetime.now().strftime('%Y-%m-%d')}\n\n"
             f"=== 현재 시장 지수 ===\n{market_ctx}\n\n"
             f"=== 자산 현황 ===\n"
             f"총 자산: {total_asset:,.0f}원 | 현금: {cash:,.0f}원\n\n"
             f"=== 리스크 승인된 매매 결정 ===\n"
-            f"{json.dumps(actionable, ensure_ascii=False, indent=2)}\n\n"
+            f"{json.dumps(prompt_actionable, ensure_ascii=False, indent=2)}\n\n"
             f"=== 주문 대상 종목 현재가 (실시간) ===\n{price_text}\n\n"
             "위 결정을 구체적 주문으로 변환해.\n"
             "entry_price는 반드시 현재가 ±5% 이내로 설정해.\n"
             "stop_loss_price는 entry_price 대비 -15% 근처.\n"
             "take_profit_price는 설정하지 마 (트레일링 스탑으로 대체).\n"
-            "각 종목의 시장 상황(등락률, 거래량)을 고려해 전략을 결정해."
+            "각 종목의 시장 상황(등락률, 거래량)을 고려해 전략을 결정해.\n"
+            "위 stock_code 목록을 누락 없이 모두 orders 에 포함해야 한다."
         )
 
         response = self._claude.ask_json(
@@ -181,22 +204,49 @@ class StrategyAgent(AnalystAgent):
 
         orders = response.get("orders", [])
 
-        # 기존 파이프라인 호환을 위해 watchlist 형식으로도 변환
+        # 코드 보존 정책: 매니저 의사결정 정보를 stock_code 매칭으로 watchlist 에
+        # 직접 주입. LLM 의 type/action/position_pct 는 무시.
         watchlist = []
+        seen_codes: set[str] = set()
         for o in orders:
+            code = o.get("stock_code")
+            meta = manager_meta_by_code.get(code)
+            if not meta:
+                # LLM 환각 — 매니저 결정에 없는 종목 무시
+                logger.warning(
+                    "[전략] LLM 환각 의심 종목 제외: %s (매니저 결정에 없음)", code,
+                )
+                continue
+            seen_codes.add(code)
             watchlist.append({
-                "stock_code": o.get("stock_code"),
+                "stock_code": code,
                 "stock_name": o.get("stock_name"),
-                "action": o.get("action"),
+                "action": meta["action"],                  # 코드 보존
+                "type": meta["type"],                      # 코드 보존
+                "sell_target_pct": meta["sell_target_pct"],  # 코드 보존
                 "entry_price": o.get("entry_price"),
                 "chase_limit": o.get("chase_limit") or o.get("entry_price"),
                 "cancel_below": o.get("cancel_below") or 0,
                 "take_profit_price": o.get("take_profit_price"),
                 "stop_loss_price": o.get("stop_loss_price"),
-                "position_pct": o.get("position_pct"),
+                "position_pct": meta["position_pct"],      # 매니저 매수 비중 (SELL 은 0)
                 "pre_market": o.get("pre_market", False),
                 "reason": o.get("reason", ""),
             })
+
+        # V4-B: LLM 응답에 매니저 결정 종목이 누락 → 당일 매매 취소
+        expected_codes = set(manager_meta_by_code.keys())
+        missing_codes = expected_codes - seen_codes
+        if missing_codes:
+            return AgentResult(
+                agent_name=self.name,
+                success=False,
+                data={"orders": orders, "missing_stock_codes": sorted(missing_codes)},
+                summary=(
+                    f"LLM 응답에 매니저 결정 종목 누락: {sorted(missing_codes)} "
+                    f"→ 당일 매매 취소"
+                ),
+            )
 
         summary = f"주문 {len(orders)}건 생성"
         if orders:
