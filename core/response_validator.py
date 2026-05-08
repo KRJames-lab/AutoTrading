@@ -23,6 +23,8 @@ class ResponseValidator:
     # 유효한 action 값
     VALID_ACTIONS = {"BUY", "SELL", "HOLD"}
     VALID_OUTLOOKS = {"상승", "하락", "횡보"}
+    # 워치리스트 type 허용 집합 (SWAP 은 risk.py 단계에서 EXIT/ADD 로 정규화됨)
+    VALID_WATCHLIST_TYPES = {"ADD", "REDUCE", "EXIT"}
 
     # 목표가 합리성 범위 (전일 종가 대비) - 한국 주식 상한가 +30% 감안
     PRICE_TOLERANCE = 0.20  # +-20% (중기 전략 기준)
@@ -235,6 +237,43 @@ class ResponseValidator:
             # 종목코드 환각 체크
             if self._known_codes and stock_code and stock_code not in self._known_codes:
                 item_errors.append(f"{prefix}: 종목코드 '{stock_code}' 미존재 (환각 의심)")
+
+            # type / sell_target_pct 검증 (코드 보존 정책의 2차 방어층)
+            type_value = item.get("type") if "type" in item else None
+            sell_target = item.get("sell_target_pct")
+            if "type" not in item or type_value is None:
+                # legacy/마이그레이션 직전 watchlist 호환을 위해 warning 만
+                warnings.append(f"{prefix}: type 미설정 (legacy 의심)")
+            elif type_value not in self.VALID_WATCHLIST_TYPES:
+                item_errors.append(
+                    f"{prefix}: type '{type_value}' 비허용 (ADD/REDUCE/EXIT)"
+                )
+            else:
+                # type↔action 일관성
+                if type_value in ("REDUCE", "EXIT") and action != "SELL":
+                    item_errors.append(
+                        f"{prefix}: type={type_value}이면 action=SELL 이어야 함 (현재 {action})"
+                    )
+                elif type_value == "ADD" and action != "BUY":
+                    item_errors.append(
+                        f"{prefix}: type=ADD 이면 action=BUY 이어야 함 (현재 {action})"
+                    )
+                # sell_target_pct 검증
+                if type_value == "REDUCE":
+                    if not isinstance(sell_target, (int, float)) or isinstance(sell_target, bool):
+                        item_errors.append(
+                            f"{prefix}: REDUCE 인데 sell_target_pct 누락 또는 잘못된 타입"
+                        )
+                    elif sell_target < 0 or sell_target > 0.30:
+                        item_errors.append(
+                            f"{prefix}: sell_target_pct {sell_target:.2f} 범위 초과 (0.00~0.30)"
+                        )
+                else:  # EXIT, ADD
+                    if sell_target is not None:
+                        warnings.append(
+                            f"{prefix}: type={type_value}인데 sell_target_pct 설정됨 - cleaned에서 None"
+                        )
+                        item = {**item, "sell_target_pct": None}
 
             errors.extend(item_errors)
             if not item_errors:
