@@ -522,5 +522,188 @@ class TestDatabaseTargetCashAnchor(unittest.TestCase):
             self.assertEqual(anchor["market_regime"], regime)
 
 
+class TestDatabaseTypeColumnMigration(unittest.TestCase):
+    """watchlist 테이블에 type/sell_target_pct 컬럼 추가 마이그레이션 검증.
+
+    - ALTER TABLE 멱등 (재실행 안전)
+    - PENDING EXPIRED 가드 키로 1회만 실행
+    - 가드 키 설정 후 신규 PENDING 은 보호 (장중 재시작 안전)
+    """
+
+    GUARD_KEY = "migration:type_column:expired_pending_v1"
+
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.db = Database(self.tmp.name)
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+
+    def _table_columns(self) -> set[str]:
+        import sqlite3
+        conn = sqlite3.connect(self.tmp.name)
+        try:
+            rows = conn.execute("PRAGMA table_info(watchlist)").fetchall()
+            return {row[1] for row in rows}
+        finally:
+            conn.close()
+
+    def test_migration_adds_type_column(self):
+        """신규 DB 부팅 후 watchlist 에 type 컬럼 존재"""
+        self.assertIn("type", self._table_columns())
+
+    def test_migration_adds_sell_target_pct_column(self):
+        """신규 DB 부팅 후 watchlist 에 sell_target_pct 컬럼 존재"""
+        self.assertIn("sell_target_pct", self._table_columns())
+
+    def test_migration_idempotent(self):
+        """Database() 두 번 호출해도 예외 없이 통과 — ALTER TABLE 중복 보호"""
+        # 추가 호출이 OperationalError 던지지 않아야 함
+        Database(self.tmp.name)
+        Database(self.tmp.name)
+        self.assertIn("type", self._table_columns())
+
+    def test_migration_expires_pending_watchlist_once(self):
+        """기존 PENDING 워치리스트는 1회 마이그레이션 시점에 EXPIRED 처리"""
+        import sqlite3
+        # 가드 키 제거 후 PENDING 행 직접 삽입 (마이그레이션 미실행 상태 시뮬)
+        conn = sqlite3.connect(self.tmp.name)
+        conn.execute(
+            "DELETE FROM pipeline_state WHERE key = ?", (self.GUARD_KEY,),
+        )
+        conn.execute(
+            """INSERT INTO watchlist
+               (date, stock_code, stock_name, action, entry_price, chase_limit,
+                cancel_below, position_pct, status)
+               VALUES ('2026-04-15', '005930', '삼성전자', 'BUY', 70000, 73000,
+                       66500, 0.10, 'PENDING')""",
+        )
+        conn.commit()
+        conn.close()
+
+        # 마이그레이션 재실행
+        Database(self.tmp.name)
+
+        conn = sqlite3.connect(self.tmp.name)
+        try:
+            row = conn.execute(
+                "SELECT status FROM watchlist WHERE stock_code = '005930'",
+            ).fetchone()
+            guard = conn.execute(
+                "SELECT value FROM pipeline_state WHERE key = ?",
+                (self.GUARD_KEY,),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        self.assertEqual(row[0], "EXPIRED", "PENDING → EXPIRED 처리되어야 함")
+        self.assertEqual(guard[0], "1", "가드 키가 1로 설정되어야 함")
+
+    def test_migration_expire_guard_skipped_on_second_run(self):
+        """가드 키 설정 후 새 PENDING 은 EXPIRED 처리되지 않음 (장중 재시작 보호)"""
+        import sqlite3
+        # 첫 마이그레이션 (setUp 시 이미 실행됨)으로 가드 키 1 상태
+        conn = sqlite3.connect(self.tmp.name)
+        guard = conn.execute(
+            "SELECT value FROM pipeline_state WHERE key = ?",
+            (self.GUARD_KEY,),
+        ).fetchone()
+        self.assertEqual(guard[0], "1", "마이그레이션 첫 실행으로 가드 설정됨")
+
+        # 정상 운영: 신규 PENDING 워치리스트 생성
+        conn.execute(
+            """INSERT INTO watchlist
+               (date, stock_code, stock_name, action, entry_price, chase_limit,
+                cancel_below, position_pct, status)
+               VALUES ('2026-05-08', '068270', '셀트리온', 'SELL', 199600, 192000,
+                       190000, 0.0, 'PENDING')""",
+        )
+        conn.commit()
+        conn.close()
+
+        # 재부팅 시뮬레이션 — 가드 키 있으므로 PENDING EXPIRED 안 함
+        Database(self.tmp.name)
+
+        conn = sqlite3.connect(self.tmp.name)
+        try:
+            row = conn.execute(
+                "SELECT status FROM watchlist WHERE stock_code = '068270'",
+            ).fetchone()
+        finally:
+            conn.close()
+
+        self.assertEqual(row[0], "PENDING", "가드 키 설정 후 PENDING 보호되어야 함")
+
+
+class TestDatabaseSaveWatchlistTypeColumn(unittest.TestCase):
+    """save_watchlist 가 type/sell_target_pct 를 INSERT 하는지 검증"""
+
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.db = Database(self.tmp.name)
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+
+    def test_save_watchlist_persists_type_and_target(self):
+        """REDUCE/EXIT/ADD 모두 type, sell_target_pct가 DB에 저장되어야 함"""
+        items = [
+            {
+                "date": "2026-05-08",
+                "stock_code": "068270",
+                "stock_name": "셀트리온",
+                "action": "SELL",
+                "entry_price": 199600.0,
+                "chase_limit": 192000.0,
+                "cancel_below": 190000.0,
+                "position_pct": 0.0,
+                "type": "REDUCE",
+                "sell_target_pct": 0.15,
+            },
+            {
+                "date": "2026-05-08",
+                "stock_code": "207940",
+                "stock_name": "삼성바이오로직스",
+                "action": "SELL",
+                "entry_price": 1510000.0,
+                "chase_limit": 1540000.0,
+                "cancel_below": 1450000.0,
+                "position_pct": 0.0,
+                "type": "EXIT",
+                "sell_target_pct": None,
+            },
+            {
+                "date": "2026-05-08",
+                "stock_code": "042700",
+                "stock_name": "한미반도체",
+                "action": "BUY",
+                "entry_price": 341000.0,
+                "chase_limit": 350000.0,
+                "cancel_below": 325000.0,
+                "position_pct": 0.10,
+                "type": "ADD",
+                "sell_target_pct": None,
+            },
+        ]
+        self.db.save_watchlist(items)
+
+        import sqlite3
+        conn = sqlite3.connect(self.tmp.name)
+        try:
+            rows = conn.execute(
+                """SELECT stock_code, type, sell_target_pct FROM watchlist
+                   WHERE date='2026-05-08' ORDER BY stock_code""",
+            ).fetchall()
+        finally:
+            conn.close()
+
+        # stock_code 정렬: 042700, 068270, 207940
+        self.assertEqual(rows[0], ("042700", "ADD", None))
+        self.assertEqual(rows[1], ("068270", "REDUCE", 0.15))
+        self.assertEqual(rows[2], ("207940", "EXIT", None))
+
+
 if __name__ == "__main__":
     unittest.main()
