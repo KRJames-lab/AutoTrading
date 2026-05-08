@@ -8,6 +8,12 @@
   - 하드 규칙 (비중, 종목수, 현금) + LLM 판단 (상관관계, 편중, 이벤트)
   - approved=false면 코드 로직에서 CANCEL 처리
   - approved=true면 final_decisions를 전략 에이전트에 전달
+
+코드 보존 정책:
+  - LLM 은 approved/risk_score/risk_factors/adjustments 만 결정
+  - final_decisions 는 코드가 매니저 decisions + LLM adjustments 로 합성
+  - 매니저 type/position_pct 는 LLM 환각 변형으로부터 보호됨
+  - SWAP 은 매니저 단계 의도 표현, 이 모듈에서 EXIT/ADD 로 정규화
 """
 import json
 import logging
@@ -17,6 +23,7 @@ from agents.base import AgentResult, AnalystAgent
 from core.claude_client import ClaudeClient
 from core.database import Database
 from core.sanitizer import sanitize_data_for_prompt
+from core.sell_calculator import compute_sell_amount
 from config.settings import RiskConfig
 
 logger = logging.getLogger(__name__)
@@ -27,6 +34,79 @@ REGIME_CASH_PCT = {
     "횡보": 0.20,
     "하락": 0.30,
 }
+
+# type → action 매핑 (코드가 결정, LLM 위임 X)
+_TYPE_TO_ACTION = {
+    "REDUCE": "SELL",
+    "EXIT": "SELL",
+    "ADD": "BUY",
+    "HOLD": "NONE",
+    "SKIP": "NONE",
+}
+
+
+def _normalize_swap_decisions(decisions: list[dict]) -> list[dict]:
+    """SWAP 결정을 EXIT/ADD 로 정규화 (얕은 복사로 원본 보존).
+
+    - SWAP + position_pct > 0 → ADD (매수측)
+    - SWAP + position_pct None/0/무효 → EXIT (매도측)
+    - 그 외 type 은 그대로 통과
+    """
+    normalized: list[dict] = []
+    for d in decisions:
+        dtype = d.get("type")
+        if dtype == "SWAP":
+            position_pct = d.get("position_pct")
+            is_buy_side = (
+                isinstance(position_pct, (int, float))
+                and not isinstance(position_pct, bool)
+                and position_pct > 0
+            )
+            new_type = "ADD" if is_buy_side else "EXIT"
+            normalized.append({**d, "type": new_type})
+        else:
+            normalized.append(dict(d))
+    return normalized
+
+
+def _build_final_decisions(
+    manager_decisions: list[dict],
+    adjustments: list[dict],
+) -> list[dict]:
+    """매니저 decisions + LLM adjustments → final_decisions 합성.
+
+    코드가 직접 만들기 때문에 LLM 환각으로 type/action 이 변형되지 않는다.
+
+    - type: 매니저 결정 그대로 (LLM 변형 차단)
+    - action: type 으로부터 코드가 결정 (_TYPE_TO_ACTION)
+    - position_pct: LLM adjustments[stock_code].adjusted_pct 가 유효 숫자면 조정,
+      없으면 매니저 결정 값 그대로
+    - 매니저 결정에 없는 stock_code 의 adjustments 는 무시
+    """
+    adj_by_code: dict[str, dict] = {}
+    for a in adjustments or []:
+        code = a.get("stock_code")
+        if code:
+            adj_by_code[code] = a
+
+    final: list[dict] = []
+    for d in manager_decisions:
+        code = d.get("stock_code")
+        dtype = d.get("type")
+        action = _TYPE_TO_ACTION.get(dtype, "NONE")
+        position_pct = d.get("position_pct")
+
+        adj = adj_by_code.get(code)
+        if adj is not None:
+            new_pct = adj.get("adjusted_pct")
+            if isinstance(new_pct, (int, float)) and not isinstance(new_pct, bool):
+                position_pct = new_pct
+
+        item = {**d, "type": dtype, "action": action}
+        if position_pct is not None:
+            item["position_pct"] = position_pct
+        final.append(item)
+    return final
 
 
 def _compute_cash_clip_bounds(
@@ -68,14 +148,12 @@ def _compute_sell_proceeds(
 ) -> float:
     """REDUCE/EXIT/SWAP-EXIT 의 매도 수익 합산 (장 시작 전 대비 현금 증가분).
 
-    - REDUCE: `max(0, current_pct - target_pct) * total_asset` (target ≥ current 면 0, Q1)
-      target 이 음수·bool·비숫자면 skip (환각 방어).
-    - EXIT: `current_pct * total_asset` (전량)
-    - SWAP 의 EXIT측 (position_pct 미존재·0 이하·비숫자·bool): 전량 매도
-    - SWAP 의 ADD측 (position_pct 유효 양수): 매도 아님 → skip
-    - holdings 없음(None) / 종목 미보유 / total_asset <= 0: 0 (Q2, Q3)
-    - **이중 계상 방지**: 같은 stock_code 에 여러 매도 결정이 중복될 경우
-      합산 후 보유 금액(`current_pct * total_asset`)으로 cap.
+    공식 동형성: core.sell_calculator.compute_sell_amount() 호출로 단일화.
+    trading.py:_calc_quantity 의 부분 매도 수량 계산도 같은 함수 사용 →
+    클리핑 추정과 실제 매도가 동일 공식 적용.
+
+    이중 계상 방지: 같은 stock_code 에 여러 매도 결정이 중복될 경우
+    합산 후 보유 금액(`current_pct * total_asset`)으로 cap.
     """
     if not holdings or total_asset <= 0:
         return 0.0
@@ -92,43 +170,29 @@ def _compute_sell_proceeds(
 
     sell_by_code: dict[str, float] = {}
     for d in decisions:
-        dtype = d.get("type")
         code = d.get("stock_code")
         if not code:
             continue
         current_pct = holdings_by_code.get(code, 0.0)
         if current_pct <= 0:
             continue
-
-        contribution = 0.0
-        if dtype == "REDUCE":
-            target = d.get("position_pct")
-            if not isinstance(target, (int, float)) or isinstance(target, bool):
-                continue
-            if target < 0:
-                continue
-            contribution = max(0.0, current_pct - target) * total_asset
-        elif dtype == "EXIT":
-            contribution = current_pct * total_asset
-        elif dtype == "SWAP":
-            position_pct = d.get("position_pct")
-            is_valid_buy_side = (
-                isinstance(position_pct, (int, float))
-                and not isinstance(position_pct, bool)
-                and position_pct > 0
-            )
-            if is_valid_buy_side:
-                continue
-            contribution = current_pct * total_asset
-
-        if contribution > 0:
-            sell_by_code[code] = sell_by_code.get(code, 0.0) + contribution
+        dtype = d.get("type")
+        sell_target_pct = d.get("position_pct") if dtype == "REDUCE" else None
+        position_pct = d.get("position_pct") if dtype == "SWAP" else None
+        amount = compute_sell_amount(
+            decision_type=dtype,
+            sell_target_pct=sell_target_pct,
+            position_pct=position_pct,
+            current_pct=current_pct,
+            total_asset=total_asset,
+        )
+        if amount > 0:
+            sell_by_code[code] = sell_by_code.get(code, 0.0) + amount
 
     sell_total = 0.0
     for code, amount in sell_by_code.items():
         current_value = holdings_by_code.get(code, 0.0) * total_asset
         sell_total += min(amount, current_value)
-
     return sell_total
 
 
@@ -316,23 +380,18 @@ class RiskAgent(AnalystAgent):
             '      "adjusted_pct": 0.20,\n'
             '      "reason": "조정 사유"\n'
             "    }\n"
-            "  ],\n"
-            '  "final_decisions": [\n'
-            "    {\n"
-            '      "type": "ADD / EXIT / HOLD / REDUCE / SWAP",\n'
-            '      "stock_code": "종목코드",\n'
-            '      "stock_name": "종목명",\n'
-            '      "position_pct": 0.20,\n'
-            '      "action": "BUY / SELL / NONE"\n'
-            "    }\n"
             "  ]\n"
             "}\n"
             "```\n\n"
+            "중요:\n"
+            "- 매니저의 type/action 결정은 너가 변경하지 않는다 (시스템이 보존)\n"
+            "- 너의 역할은 비중(position_pct)만 조정하는 것\n"
+            "- 조정이 필요한 종목만 adjustments 에 포함 (조정 불필요면 빈 배열)\n"
+            "- adjustments[].adjusted_pct 는 0.00~0.30 범위 숫자\n"
+            "- HOLD/EXIT 종목은 adjustments 대상이 아님 (비중 조정 무의미)\n\n"
             "제약:\n"
-            "- approved=false는 CRITICAL 리스크가 조정으로도 해결 불가능한 경우에만\n"
-            "- 대부분의 경우 비중 조정으로 approved=true를 유지\n"
-            "- final_decisions에는 조정이 반영된 최종 결정만 포함\n"
-            "- HOLD 종목도 final_decisions에 포함 (action: NONE)"
+            "- approved=false 는 CRITICAL 리스크가 조정으로도 해결 불가능한 경우에만\n"
+            "- 대부분의 경우 비중 조정(adjustments)으로 approved=true 를 유지"
         )
 
     def run_with_portfolio(self, portfolio_decision: AgentResult, sector_etf_data: dict | None = None) -> AgentResult:
@@ -384,16 +443,17 @@ class RiskAgent(AnalystAgent):
             max_change_pct_regime_shift=rc.max_daily_cash_change_pct_regime_shift,
         )
 
-        # 매수 예상 금액 합산 (LLM 출력 타입 방어)
-        # _clip_buy_decisions 의 집계와 필터를 동일하게 유지해, 프롬프트에 표시되는
-        # "매수 후 예상 현금 비중" 과 실제 클리핑 기준이 일치하도록 한다.
-        # (이전에는 0.30 상한 필터가 추가돼 있어서 한도 초과 결정이 프롬프트에만
-        #  빠져 있었고, 그 결과 LLM 이 실제보다 현금 여유가 많다고 오해할 수 있었음)
-        decisions = pm_data.get("decisions", [])
+        # 매니저 decisions 추출 + SWAP → EXIT/ADD 정규화 (코드 보존 정책 1단계)
+        # LLM 에게는 정규화된 view 만 노출해 SWAP 표현으로 인한 혼동을 차단한다.
+        raw_decisions = pm_data.get("decisions", [])
+        decisions = _normalize_swap_decisions(raw_decisions)
+        pm_data_for_prompt = {**pm_data, "decisions": decisions}
+
+        # 매수 예상 금액 합산 (정규화 후엔 SWAP 없고 ADD 만 카운트)
         buy_total = sum(
             d["position_pct"] * total_asset
             for d in decisions
-            if d.get("type") in ("ADD", "SWAP")
+            if d.get("type") == "ADD"
             and isinstance(d.get("position_pct"), (int, float))
             and not isinstance(d.get("position_pct"), bool)
             and d["position_pct"] > 0
@@ -481,8 +541,8 @@ class RiskAgent(AnalystAgent):
                 f"({cash_anchor['date']}, 레짐 {cash_anchor['market_regime']})\n"
                 f"오늘 허용 범위: {clip_lo:.0%} ~ {clip_hi:.0%} "
                 f"({'레짐 전환 완화 ±{:.0%}'.format(rc.max_daily_cash_change_pct_regime_shift) if regime_shifted else '±{:.0%}'.format(rc.max_daily_cash_change_pct)})\n"
-                f"제약: final_decisions 집행 후 현금 비중이 이 범위에 들어와야 함. "
-                f"초과 시 BUY(ADD/SWAP-ADD측) 비중을 조정하라\n"
+                f"제약: 집행 후 현금 비중이 이 범위에 들어와야 함. "
+                f"초과 시 ADD 비중 조정(adjustments) 권고\n"
             )
         else:
             clip_section = (
@@ -491,8 +551,8 @@ class RiskAgent(AnalystAgent):
             )
 
         prompt = (
-            f"=== 포트폴리오 매니저 결정 ===\n"
-            f"{json.dumps(pm_data, ensure_ascii=False, indent=2)}\n\n"
+            f"=== 포트폴리오 매니저 결정 (SWAP 은 EXIT/ADD 로 정규화됨) ===\n"
+            f"{json.dumps(pm_data_for_prompt, ensure_ascii=False, indent=2)}\n\n"
             f"=== 현재 포트폴리오 ===\n"
             f"{json.dumps(portfolio, ensure_ascii=False, indent=2)}\n\n"
             f"=== 합산 검증 ===\n"
@@ -511,14 +571,14 @@ class RiskAgent(AnalystAgent):
             "3. 섹터 편중 (50% 한도) 확인\n"
             "4. 이벤트 리스크 평가\n"
             "5. 일일 현금 변화 한도 위반 여부 확인 (위 섹션 참조)\n"
-            "6. 위반/위험 시 비중을 조정해서 final_decisions 생성"
+            "6. 위반/위험 시 비중 조정 사항을 adjustments 에 기재 (type/action 변경 X)"
         )
 
         response = self._claude.ask_json(
             prompt=prompt,
             model=self._model,
             system_prompt=self.role_prompt,
-            required_fields=["approved", "risk_score", "final_decisions"],
+            required_fields=["approved", "risk_score"],
         )
 
         if "error" in response:
@@ -534,11 +594,14 @@ class RiskAgent(AnalystAgent):
         approved = response.get("approved", False)
         score = response.get("risk_score", "?")
 
-        # 결정적 클리핑 재검증: LLM 응답의 final_decisions 를 한도 내로 조정
-        # holdings 를 전달해 REDUCE/EXIT/SWAP-EXIT 매도 수익을 cash 에 선반영 (Q5 B안)
-        final_decisions_raw = response.get("final_decisions", [])
+        # 코드 보존 정책 2단계: 매니저 정규화 decisions + LLM adjustments → final_decisions
+        # LLM 은 type/action 을 결정하지 않는다 (코드가 보존)
+        final_decisions_pre_clip = _build_final_decisions(decisions, adjustments)
+
+        # 결정적 클리핑 재검증: 한도 내로 조정
+        # holdings 를 전달해 REDUCE/EXIT/SWAP-EXIT 매도 수익을 cash 에 선반영
         final_decisions, clip_info = _clip_buy_decisions(
-            decisions=final_decisions_raw,
+            decisions=final_decisions_pre_clip,
             cash=cash,
             total_asset=total_asset,
             lo=clip_lo,
