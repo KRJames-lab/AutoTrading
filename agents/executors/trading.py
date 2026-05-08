@@ -702,20 +702,12 @@ class TradingAgent(BaseAgent):
     _DEFAULT_POSITION_PCT = 0.10
 
     def _calc_quantity(self, item: dict) -> int:
-        """BUY: position_pct 기반 수량 계산 / SELL: 보유 수량 전량"""
+        """BUY: position_pct 기반 수량 계산 / SELL: type 별 분기"""
         action = item.get("action", "")
-        stock_code = item.get("stock_code", "")
-
         if action == "SELL":
-            try:
-                for h in self._db.get_portfolio():
-                    if h["stock_code"] == stock_code:
-                        return h["quantity"]
-                logger.warning("[수량계산] %s 보유 내역 없음 — 매도 불가", item.get("stock_name", stock_code))
-            except Exception as e:
-                logger.error("[수량계산] %s 보유 조회 실패: %s", item.get("stock_name", stock_code), e)
-            return 0
+            return self._calc_sell_quantity(item)
 
+        stock_code = item.get("stock_code", "")
         position_pct = item.get("position_pct", self._DEFAULT_POSITION_PCT)
         entry_price = item.get("entry_price", 0)
 
@@ -737,6 +729,124 @@ class TradingAgent(BaseAgent):
             return remaining
 
         return target_qty
+
+    def _calc_sell_quantity(self, item: dict) -> int:
+        """SELL 분기 — type 별 부분/전량 매도 수량 결정.
+
+        - type=EXIT: 보유 전량
+        - type=REDUCE: (current_pct - sell_target_pct) × total_asset / current_price
+          * 잔존 목표 ≥ 현재 비중 → EXPIRED + WARNING + 0
+          * 1주 미만 → EXPIRED + SKIPPED + 0
+          * 부동소수점 cap 으로 보유 수량 초과 방지
+        - type=NULL/기타: 매도 차단 + WARNING (legacy 잔류 보호)
+        """
+        from core.sell_calculator import compute_sell_amount
+
+        stock_code = item.get("stock_code", "")
+        stock_name = item.get("stock_name", stock_code)
+
+        try:
+            portfolio = self._db.get_portfolio()
+        except Exception as e:
+            logger.error("[수량계산] %s 보유 조회 실패: %s", stock_name, e)
+            return 0
+
+        holding = next(
+            (h for h in portfolio if h["stock_code"] == stock_code), None,
+        )
+        if not holding:
+            logger.warning("[수량계산] %s 보유 내역 없음 — 매도 불가", stock_name)
+            return 0
+
+        holding_qty = holding["quantity"]
+        sell_type = item.get("type")
+
+        if not sell_type:
+            logger.warning(
+                "[수량계산] %s SELL 인데 type 누락 (legacy 의심) — 매도 차단",
+                stock_name,
+            )
+            return 0
+
+        if sell_type == "EXIT":
+            return holding_qty
+
+        if sell_type == "REDUCE":
+            sell_target_pct = item.get("sell_target_pct")
+            current_price = (
+                holding.get("current_price") or holding.get("avg_price", 0)
+            )
+            if current_price <= 0:
+                logger.warning(
+                    "[수량계산] %s current_price 무효 (%s) — 매도 차단",
+                    stock_name, current_price,
+                )
+                return 0
+
+            summary = self._db.get_daily_summary()
+            total_asset = (summary or {}).get("total_asset", 30_000_000)
+            if total_asset <= 0:
+                return 0
+            current_pct = (current_price * holding_qty) / total_asset
+
+            amount = compute_sell_amount(
+                decision_type="REDUCE",
+                sell_target_pct=sell_target_pct,
+                position_pct=None,
+                current_pct=current_pct,
+                total_asset=total_asset,
+            )
+
+            today = datetime.now().strftime("%Y-%m-%d")
+            if amount <= 0:
+                # target ≥ current 인 경우만 EXPIRED (무효 target 은 다음 사이클 재시도 여지 남김)
+                target_valid = (
+                    isinstance(sell_target_pct, (int, float))
+                    and not isinstance(sell_target_pct, bool)
+                    and sell_target_pct >= 0
+                )
+                if target_valid and sell_target_pct >= current_pct:
+                    logger.warning(
+                        "[수량계산] %s 목표비중 %.2f%% ≥ 현재 %.2f%% — "
+                        "매도 무의미, EXPIRED",
+                        stock_name, sell_target_pct * 100, current_pct * 100,
+                    )
+                    try:
+                        self._db.update_watchlist_status(
+                            today, stock_code, "EXPIRED",
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "[수량계산] %s EXPIRED 처리 실패: %s", stock_name, e,
+                        )
+                return 0
+
+            sell_qty = int(amount / current_price)
+            sell_qty = min(sell_qty, holding_qty)  # 부동소수점 cap
+
+            if sell_qty < 1:
+                logger.info(
+                    "[수량계산] %s REDUCE 결과 1주 미만 (%.2f주) — SKIPPED + EXPIRED",
+                    stock_name, amount / current_price,
+                )
+                try:
+                    self._db.update_watchlist_status(
+                        today, stock_code, "EXPIRED",
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "[수량계산] %s EXPIRED 처리 실패: %s", stock_name, e,
+                    )
+                return 0
+
+            return sell_qty
+
+        # 알 수 없는 type
+        logger.warning(
+            "[수량계산] %s SELL 의 알 수 없는 type=%r — 매도 차단",
+            stock_name, sell_type,
+        )
+        return 0
 
     def execute_sell(self, trade: dict, phase: str = "") -> dict:
         """매도 주문 실행 + 포트폴리오 갱신 (외부 호출용)
