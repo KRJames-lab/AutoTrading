@@ -600,6 +600,29 @@ class TestDatabaseTypeColumnMigration(unittest.TestCase):
         self.assertEqual(row[0], "EXPIRED", "PENDING → EXPIRED 처리되어야 함")
         self.assertEqual(guard[0], "1", "가드 키가 1로 설정되어야 함")
 
+    def test_migration_alter_error_handler_filters_by_message(self):
+        """ALTER 예외 처리가 'duplicate column' 메시지만 무시하고 나머지는 raise 하는지
+        소스 코드 패턴으로 검증 (sqlite3.Connection.execute 는 monkey-patch 불가).
+        """
+        import inspect
+        from core import database as db_module
+        src = inspect.getsource(db_module.Database._init_tables)
+        # ALTER TABLE 예외 처리 부분에 메시지 화이트리스트 패턴 존재 확인
+        self.assertIn('"duplicate column" not in str(e).lower()', src)
+        self.assertIn("raise", src.split('"duplicate column"')[1][:200],
+                      "duplicate column 외 OperationalError 는 raise 해야 함")
+
+    def test_migration_swallows_duplicate_column_error(self):
+        """duplicate column name OperationalError 는 정상적으로 무시"""
+        # Database 를 두 번 생성 (첫 번째 호출에서 type 컬럼 추가됨)
+        # 두 번째에서 동일한 ALTER 가 duplicate column 으로 실패하는데 무시되어야 함
+        Database(self.tmp.name)
+        # 두 번째 호출에서 예외 없이 통과해야 함
+        try:
+            Database(self.tmp.name)
+        except Exception as e:
+            self.fail(f"duplicate column error 가 raise 됨: {e}")
+
     def test_migration_expire_guard_skipped_on_second_run(self):
         """가드 키 설정 후 새 PENDING 은 EXPIRED 처리되지 않음 (장중 재시작 보호)"""
         import sqlite3

@@ -208,7 +208,8 @@ class ResponseValidator:
             if action == "BUY" and isinstance(tp, (int, float)) and isinstance(entry_price, (int, float)):
                 if tp > 0 and tp <= entry_price:
                     warnings.append(f"{prefix}: take_profit_price({tp}) <= entry_price({entry_price}), 무효화")
-                    item["take_profit_price"] = 0
+                    # 입력 원본 보존: 새 dict 로 교체 (이 함수 내 다른 mutation 패턴과 통일)
+                    item = {**item, "take_profit_price": 0}
                 elif not tp:
                     warnings.append(f"{prefix}: take_profit_price 미설정 (모니터 익절가 없음)")
 

@@ -799,7 +799,10 @@ class TradingAgent(BaseAgent):
 
             today = datetime.now().strftime("%Y-%m-%d")
             if amount <= 0:
-                # target ≥ current 인 경우만 EXPIRED (무효 target 은 다음 사이클 재시도 여지 남김)
+                # 두 가지 케이스 모두 EXPIRED 처리:
+                #   (a) target ≥ current → 매도 무의미
+                #   (b) target 무효 (None/bool/음수) → 다음 사이클에서도 같은 결과,
+                #       PENDING 잔류 시 5분 사이클마다 무한 재시도되어 자원 낭비
                 target_valid = (
                     isinstance(sell_target_pct, (int, float))
                     and not isinstance(sell_target_pct, bool)
@@ -811,14 +814,20 @@ class TradingAgent(BaseAgent):
                         "매도 무의미, EXPIRED",
                         stock_name, sell_target_pct * 100, current_pct * 100,
                     )
-                    try:
-                        self._db.update_watchlist_status(
-                            today, stock_code, "EXPIRED",
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            "[수량계산] %s EXPIRED 처리 실패: %s", stock_name, e,
-                        )
+                else:
+                    logger.warning(
+                        "[수량계산] %s REDUCE sell_target_pct 무효(%r) — "
+                        "무한 재시도 방지를 위해 EXPIRED",
+                        stock_name, sell_target_pct,
+                    )
+                try:
+                    self._db.update_watchlist_status(
+                        today, stock_code, "EXPIRED",
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "[수량계산] %s EXPIRED 처리 실패: %s", stock_name, e,
+                    )
                 return 0
 
             sell_qty = int(amount / current_price)

@@ -248,6 +248,24 @@ class TestCalcQuantityReduce:
             _, qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
             assert qty == 0, f"invalid={invalid!r} → 0 반환해야 함 (got {qty})"
 
+    def test_reduce_invalid_target_expires_watchlist(self):
+        """REDUCE + sell_target_pct 무효 → EXPIRED 처리 (무한 재시도 방지)."""
+        portfolio = [{
+            "stock_code": "001", "quantity": 10,
+            "avg_price": 100_000, "current_price": 200_000,
+        }]
+        for invalid in (None, True, -0.10):
+            item = {
+                "action": "SELL", "stock_code": "001",
+                "type": "REDUCE", "sell_target_pct": invalid,
+            }
+            agent, qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+            assert qty == 0
+            assert agent._db.update_watchlist_status.called, (
+                f"invalid={invalid!r} → EXPIRED 처리되어야 함 "
+                f"(무한 재시도 방지)"
+            )
+
 
 class TestPremarketGapLimit:
     """동시호가 갭 허용 범위 검증 (max_price_gap_pct=5%)."""

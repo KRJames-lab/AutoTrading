@@ -217,6 +217,12 @@ class StrategyAgent(AnalystAgent):
                     "[전략] LLM 환각 의심 종목 제외: %s (매니저 결정에 없음)", code,
                 )
                 continue
+            if code in seen_codes:
+                # LLM 이 같은 stock_code 를 중복 출력한 경우 → 첫 항목만 채택
+                logger.warning(
+                    "[전략] LLM 중복 종목 출력 무시: %s (이미 watchlist 에 추가됨)", code,
+                )
+                continue
             seen_codes.add(code)
             watchlist.append({
                 "stock_code": code,

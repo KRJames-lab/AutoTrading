@@ -217,6 +217,40 @@ class TestStrategyCodePreservation(unittest.TestCase):
         codes = [w["stock_code"] for w in wl]
         self.assertEqual(codes, ["042700"], "환각 종목 제외")
 
+    def test_llm_duplicate_stock_code_deduplicated(self):
+        """LLM 이 같은 stock_code 를 두 번 출력하면 watchlist 에 1개만 진입 (첫 항목 채택)"""
+        manager_decisions = [
+            {"type": "REDUCE", "stock_code": "068270", "stock_name": "셀트리온",
+             "position_pct": 0.15, "action": "SELL"},
+        ]
+        llm_response = {
+            "orders": [
+                {
+                    "stock_code": "068270", "stock_name": "셀트리온",
+                    "action": "SELL", "entry_price": 199_600,
+                    "chase_limit": 192_000, "cancel_below": 190_000,
+                    "stop_loss_price": 169_660, "pre_market": False,
+                    "reason": "1차",
+                },
+                {
+                    "stock_code": "068270", "stock_name": "셀트리온",
+                    "action": "SELL", "entry_price": 198_000,  # 다른 가격
+                    "chase_limit": 192_000, "cancel_below": 190_000,
+                    "stop_loss_price": 168_300, "pre_market": False,
+                    "reason": "2차 (중복)",
+                },
+            ],
+        }
+        agent = _make_strategy_agent(llm_response)
+        result = agent.create_orders(
+            _make_risk_result(manager_decisions),
+            cached_prices=_cached_prices_for(manager_decisions),
+        )
+        self.assertTrue(result.success)
+        wl = result.data["watchlist"]
+        self.assertEqual(len(wl), 1, "중복 stock_code 는 1건만 watchlist 진입")
+        self.assertEqual(wl[0]["entry_price"], 199_600, "첫 항목 채택")
+
     def test_llm_missing_manager_stock_code_returns_failure(self):
         """V4-B: 매니저 결정에 있는데 LLM 응답에서 누락 → success=False (매매 취소)"""
         manager_decisions = [
