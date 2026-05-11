@@ -69,6 +69,32 @@ def _normalize_swap_decisions(decisions: list[dict]) -> list[dict]:
     return normalized
 
 
+def _resolve_same_code_conflicts(decisions: list[dict]) -> list[dict]:
+    """같은 stock_code 에 EXIT 와 ADD 가 동시 존재할 때 EXIT 우선 (옵션 B).
+
+    매니저가 SWAP 양측에 같은 종목을 출력하는 모순 케이스 방어.
+    예) 셀트리온 청산 + 셀트리온 재매수 의도 → ADD 제거, 매도만 적용.
+
+    의도된 보수적 정책: 보유 청산 신호는 살리고 즉시 재매수는 차단.
+    다음 사이클에 매니저가 새 상황에서 ADD 를 다시 결정하도록 양도.
+    """
+    exit_codes = {
+        d["stock_code"] for d in decisions
+        if d.get("type") == "EXIT" and d.get("stock_code")
+    }
+    resolved: list[dict] = []
+    for d in decisions:
+        if d.get("type") == "ADD" and d.get("stock_code") in exit_codes:
+            logger.warning(
+                "[리스크] 같은 stock_code=%s 에 EXIT+ADD 동시 존재 — "
+                "ADD 제거 (EXIT 우선 정책)",
+                d.get("stock_code"),
+            )
+            continue
+        resolved.append(d)
+    return resolved
+
+
 def _build_final_decisions(
     manager_decisions: list[dict],
     adjustments: list[dict],
@@ -79,8 +105,9 @@ def _build_final_decisions(
 
     - type: 매니저 결정 그대로 (LLM 변형 차단)
     - action: type 으로부터 코드가 결정 (_TYPE_TO_ACTION)
-    - position_pct: LLM adjustments[stock_code].adjusted_pct 가 유효 숫자면 조정,
-      없으면 매니저 결정 값 그대로
+    - position_pct: type=="ADD" 인 경우에만 LLM adjustments[].adjusted_pct 적용.
+      REDUCE 의 position_pct 는 "잔존 목표 비중" 이라 의미가 달라 LLM 변형 차단.
+      EXIT/HOLD/SKIP 도 position_pct 가 의사결정 정보가 아니므로 차단.
     - 매니저 결정에 없는 stock_code 의 adjustments 는 무시
     """
     adj_by_code: dict[str, dict] = {}
@@ -96,8 +123,9 @@ def _build_final_decisions(
         action = _TYPE_TO_ACTION.get(dtype, "NONE")
         position_pct = d.get("position_pct")
 
+        # ADD 만 adjustments 대상. REDUCE 잔존목표 / EXIT / HOLD / SKIP 은 매니저 결정 보존
         adj = adj_by_code.get(code)
-        if adj is not None:
+        if adj is not None and dtype == "ADD":
             new_pct = adj.get("adjusted_pct")
             if isinstance(new_pct, (int, float)) and not isinstance(new_pct, bool):
                 position_pct = new_pct
@@ -177,6 +205,11 @@ def _compute_sell_proceeds(
         if current_pct <= 0:
             continue
         dtype = d.get("type")
+        # NOTE: REDUCE 의 잔존 목표 비중은 매니저 decisions 에서 `position_pct` 키로
+        # 저장된다. 별도 sell_target_pct 컬럼은 watchlist DB 단계(strategy.py 변환 후)
+        # 에서 추가되는 것이며 final_decisions 단계에는 존재하지 않는다.
+        # trading.py:_calc_sell_quantity 는 watchlist 단계의 sell_target_pct 를 사용하나,
+        # 두 값의 source 는 동일(final_decisions[].position_pct)하여 일관성 보장됨.
         sell_target_pct = d.get("position_pct") if dtype == "REDUCE" else None
         position_pct = d.get("position_pct") if dtype == "SWAP" else None
         amount = compute_sell_amount(
@@ -385,10 +418,12 @@ class RiskAgent(AnalystAgent):
             "```\n\n"
             "중요:\n"
             "- 매니저의 type/action 결정은 너가 변경하지 않는다 (시스템이 보존)\n"
-            "- 너의 역할은 비중(position_pct)만 조정하는 것\n"
-            "- 조정이 필요한 종목만 adjustments 에 포함 (조정 불필요면 빈 배열)\n"
+            "- 너의 역할은 신규 매수(ADD) 비중(position_pct)만 조정하는 것\n"
+            "- 조정이 필요한 ADD 종목만 adjustments 에 포함 (조정 불필요면 빈 배열)\n"
             "- adjustments[].adjusted_pct 는 0.00~0.30 범위 숫자\n"
-            "- HOLD/EXIT 종목은 adjustments 대상이 아님 (비중 조정 무의미)\n\n"
+            "- ADD 가 아닌 type (HOLD/EXIT/REDUCE/SKIP) 은 adjustments 대상이 아님:\n"
+            "  - HOLD/EXIT/SKIP: 매도 또는 보유 유지라 비중 조정이 의미 없음\n"
+            "  - REDUCE: 매니저의 잔존 목표 비중이 이미 의사결정. LLM 추가 조정은 의미 모호\n\n"
             "제약:\n"
             "- approved=false 는 CRITICAL 리스크가 조정으로도 해결 불가능한 경우에만\n"
             "- 대부분의 경우 비중 조정(adjustments)으로 approved=true 를 유지"
@@ -443,10 +478,12 @@ class RiskAgent(AnalystAgent):
             max_change_pct_regime_shift=rc.max_daily_cash_change_pct_regime_shift,
         )
 
-        # 매니저 decisions 추출 + SWAP → EXIT/ADD 정규화 (코드 보존 정책 1단계)
-        # LLM 에게는 정규화된 view 만 노출해 SWAP 표현으로 인한 혼동을 차단한다.
+        # 매니저 decisions 추출 + SWAP → EXIT/ADD 정규화 + 같은 stock_code 충돌 해결
+        # (코드 보존 정책 1단계) LLM 에게는 정규화·정리된 view 만 노출해 혼동 차단.
+        # 같은 stock_code 의 EXIT+ADD 모순은 EXIT 우선 (옵션 B), ADD 제거.
         raw_decisions = pm_data.get("decisions", [])
         decisions = _normalize_swap_decisions(raw_decisions)
+        decisions = _resolve_same_code_conflicts(decisions)
         pm_data_for_prompt = {**pm_data, "decisions": decisions}
 
         # 매수 예상 금액 합산 (정규화 후엔 SWAP 없고 ADD 만 카운트)

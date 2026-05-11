@@ -13,6 +13,7 @@ import unittest
 from agents.analysts.risk import (
     _build_final_decisions,
     _normalize_swap_decisions,
+    _resolve_same_code_conflicts,
 )
 
 
@@ -145,6 +146,94 @@ class TestBuildFinalDecisions(unittest.TestCase):
         self.assertEqual(types["002"], "ADD")
         self.assertEqual(actions["001"], "SELL")
         self.assertEqual(actions["002"], "BUY")
+
+
+class TestResolveSameCodeConflicts(unittest.TestCase):
+    """SWAP 양측 같은 stock_code 충돌 해결 (옵션 B: EXIT 우선)"""
+
+    def test_same_code_exit_and_add_keeps_exit_only(self):
+        """같은 stock_code 의 EXIT+ADD → EXIT 만 살아남고 ADD 제거"""
+        decisions = _normalize_swap_decisions([
+            {"type": "SWAP", "stock_code": "068270", "stock_name": "셀트리온"},
+            {"type": "SWAP", "stock_code": "068270", "position_pct": 0.20},
+        ])
+        resolved = _resolve_same_code_conflicts(decisions)
+        types = [d["type"] for d in resolved]
+        self.assertEqual(types, ["EXIT"])
+        self.assertEqual(resolved[0]["stock_code"], "068270")
+
+    def test_different_codes_pass_through(self):
+        """서로 다른 stock_code 의 EXIT/ADD 는 그대로 통과 (정상 SWAP)"""
+        decisions = [
+            {"type": "EXIT", "stock_code": "068270"},
+            {"type": "ADD",  "stock_code": "042700", "position_pct": 0.20},
+        ]
+        resolved = _resolve_same_code_conflicts(decisions)
+        self.assertEqual(len(resolved), 2)
+        codes = {d["stock_code"] for d in resolved}
+        self.assertEqual(codes, {"068270", "042700"})
+
+    def test_no_exit_no_conflict(self):
+        """EXIT 가 없으면 ADD 는 모두 통과 (정상)"""
+        decisions = [
+            {"type": "ADD", "stock_code": "042700", "position_pct": 0.20},
+            {"type": "ADD", "stock_code": "068270", "position_pct": 0.10},
+        ]
+        resolved = _resolve_same_code_conflicts(decisions)
+        self.assertEqual(len(resolved), 2)
+
+    def test_reduce_with_same_code_as_exit_not_affected(self):
+        """REDUCE 는 ADD 가 아니므로 같은 stock_code EXIT 와도 충돌 처리 안 됨
+
+        (그러나 매니저가 동일 종목에 REDUCE+EXIT 를 동시 출력하는 것 자체가 모순이라
+        실제 발생 가능성은 낮음. 이 케이스는 별도 정책 필요 시 추후 확장.)
+        """
+        decisions = [
+            {"type": "EXIT", "stock_code": "068270"},
+            {"type": "REDUCE", "stock_code": "068270", "position_pct": 0.10},
+        ]
+        resolved = _resolve_same_code_conflicts(decisions)
+        types = [d["type"] for d in resolved]
+        self.assertIn("EXIT", types)
+        self.assertIn("REDUCE", types)
+
+
+class TestBuildFinalDecisionsTypeRestriction(unittest.TestCase):
+    """adjustments 는 ADD type 에만 적용 (REDUCE/EXIT/HOLD/SKIP 는 매니저 결정 보존)"""
+
+    def test_reduce_ignores_adjustments(self):
+        """REDUCE 의 잔존 목표 비중은 LLM adjusted_pct 로 덮어쓰지 않음"""
+        manager_decisions = [
+            {"type": "REDUCE", "stock_code": "068270", "position_pct": 0.05},
+        ]
+        adjustments = [
+            {"stock_code": "068270", "adjusted_pct": 0.10, "reason": "LLM 변형 시도"},
+        ]
+        final = _build_final_decisions(manager_decisions, adjustments)
+        # 매니저 원본 잔존 목표 0.05 유지 (LLM 0.10 무시)
+        self.assertAlmostEqual(final[0]["position_pct"], 0.05)
+
+    def test_exit_ignores_adjustments(self):
+        """EXIT 는 adjustments 대상 아님 — position_pct 가 매니저에 없으면 item 에도 없음"""
+        manager_decisions = [
+            {"type": "EXIT", "stock_code": "068270"},
+        ]
+        adjustments = [
+            {"stock_code": "068270", "adjusted_pct": 0.10},
+        ]
+        final = _build_final_decisions(manager_decisions, adjustments)
+        self.assertNotIn("position_pct", final[0])
+
+    def test_add_applies_adjustments(self):
+        """ADD 는 adjustments 적용 — LLM adjusted_pct 가 매니저 비중을 덮어씀"""
+        manager_decisions = [
+            {"type": "ADD", "stock_code": "042700", "position_pct": 0.20},
+        ]
+        adjustments = [
+            {"stock_code": "042700", "adjusted_pct": 0.10, "reason": "리스크 조정"},
+        ]
+        final = _build_final_decisions(manager_decisions, adjustments)
+        self.assertAlmostEqual(final[0]["position_pct"], 0.10)
 
 
 if __name__ == "__main__":
