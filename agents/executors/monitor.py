@@ -1,11 +1,12 @@
 """모니터링 에이전트 - 보유 종목 감시 + 워치리스트 진입 + DART 공시 대응"""
 import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from agents.base import AgentResult, BaseAgent
+from core.atr_calculator import ATR_STALE_DAYS, compute_atr, compute_atr_ratio
 from core.claude_client import ClaudeClient
 from core.database import Database
+from core.price_tracker import compute_g_logic
 from core.risk_guard import RiskGuard
 from config.settings import RiskConfig
 from services.kis_api import KISApiService
@@ -13,8 +14,9 @@ from services.kis_api import KISApiService
 logger = logging.getLogger(__name__)
 
 # 매도 실패 쿨다운: 같은 종목 재시도까지 최소 대기 사이클 수
-SELL_RETRY_COOLDOWN = 3  # 5분 x 3 = 15분
-SELL_SUBMITTED_COOLDOWN = 72  # 5분 x 72 = 6시간 (장 마감까지 재처리 방지)
+# 모니터링 1분 주기 기준 — 주기 변경 시 함께 조정 필요
+SELL_RETRY_COOLDOWN = 15  # 1분 x 15 = 15분
+SELL_SUBMITTED_COOLDOWN = 360  # 1분 x 360 = 6시간 (장 마감까지 재처리 방지)
 
 
 def _normalize_tick_price(price: int, round_down: bool = True) -> int:
@@ -70,9 +72,12 @@ class MonitorAgent(BaseAgent):
             logger.error("[모니터링] KIS API 초기화 실패: %s", e)
             self._kis = None
         self._sell_cooldowns: dict[str, int] = {}
+        # 가격 갱신 실패 종목 (KIS 일시 오류) — 손절 판정 스킵용 (다음 사이클 재시도)
+        self._stale_codes: set[str] = set()
         # DART: 이미 처리한 공시 접수번호 (같은 공시 반복 처리 방지)
         self._processed_disclosures: set[str] = set()
-        # P2 API 호출 주기 카운터 (3사이클=15분마다 P2 데이터 갱신)
+        # 사이클 카운터 — 장 시작 첫 사이클 감지용 (_check_holdings 쿨다운 클리어)
+        # P2 호출 빈도는 datetime 기반(check()에서 minute % 5)으로 분리됨
         self._cycle_count = 0
 
     @property
@@ -84,11 +89,12 @@ class MonitorAgent(BaseAgent):
         return "장중 모니터링 에이전트 - 가격 감시, 워치리스트 진입, 공시 대응"
 
     def check(self, trading_agent=None) -> AgentResult:
-        """현재 포트폴리오 상태 체크 + 워치리스트 진입 + DART 공시"""
+        """현재 포트폴리오 상태 체크 + 워치리스트 진입 (DART 공시는 check_dart_only 별도 cron)"""
         self._cycle_count += 1
-        # P2 API(분봉/체결/시간대별)는 3사이클(15분)마다 호출
-        # TODO: VI/분봉/체결 API 추가 시 아래 플래그로 호출 분기
-        self._include_p2 = (self._cycle_count % 3 == 0)
+        # P2 API(분봉/체결/시간대별) 호출 빈도: 시각 기반 5분 그리드 (재시작에도 일관)
+        # 현재 VI/분봉/체결 API 실사용처 없음 (event_monitor.py는 미연결 상태).
+        # TODO: 실사용처 연결 시 아래 플래그로 호출 분기
+        self._include_p2 = (datetime.now().minute % 5 == 0)
 
         # 장 시작 첫 사이클: 전날 잔여 쿨다운 초기화 (장 종료 후 잔류 방지)
         if self._cycle_count == 1 and self._sell_cooldowns:
@@ -127,9 +133,6 @@ class MonitorAgent(BaseAgent):
         if trading_agent:
             watchlist_entries = trading_agent.check_watchlist_entry()
 
-        # ③ DART 공시 체크
-        dart_actions = self._check_dart_disclosures()
-
         # 결과 요약
         summary_parts = []
         portfolio = self._db.get_portfolio()
@@ -140,12 +143,10 @@ class MonitorAgent(BaseAgent):
             summary_parts.append(f"매도: {len(sell_orders)}건")
         if watchlist_entries:
             summary_parts.append(f"워치리스트 진입: {len(watchlist_entries)}건")
-        if dart_actions:
-            summary_parts.append(f"공시 대응: {len(dart_actions)}건")
 
         summary = " | ".join(summary_parts)
 
-        if sell_orders or dart_actions:
+        if sell_orders:
             self._db.save_agent_report(
                 agent_name=self.name,
                 report_type="AutoSell",
@@ -161,8 +162,43 @@ class MonitorAgent(BaseAgent):
                 "alerts": alerts,
                 "sell_orders": sell_orders,
                 "watchlist_entries": watchlist_entries,
-                "dart_actions": dart_actions,
             },
+            summary=summary,
+        )
+
+    def check_dart_only(self) -> AgentResult:
+        """DART 공시만 별도로 체크 (5분 주기 cron 전용 진입점)
+
+        장중 모니터링(1분)과 분리되어 DART API 호출 빈도를 제한하기 위함.
+        장 시간 밖에서는 즉시 종료한다.
+        """
+        now = datetime.now()
+        market_open = now.replace(hour=9, minute=0, second=0)
+        market_close = now.replace(hour=15, minute=30, second=0)
+
+        if not (market_open <= now <= market_close):
+            return AgentResult(
+                agent_name=self.name,
+                success=True,
+                data={"status": "MARKET_CLOSED"},
+                summary="장 시간이 아닙니다.",
+            )
+
+        dart_actions = self._check_dart_disclosures()
+        summary = f"공시 체크: {len(dart_actions)}건 대응" if dart_actions else "공시 체크: 변화 없음"
+
+        if dart_actions:
+            self._db.save_agent_report(
+                agent_name=self.name,
+                report_type="DartCheck",
+                content=summary,
+                summary=summary,
+            )
+
+        return AgentResult(
+            agent_name=self.name,
+            success=True,
+            data={"dart_actions": dart_actions},
             summary=summary,
         )
 
@@ -182,14 +218,14 @@ class MonitorAgent(BaseAgent):
         alerts = []
         sell_orders = []
 
-        # 쿨다운 카운터 감소
+        # 쿨다운 카운터 감소 (감소 먼저 → 0 이하 만료 제거 순서로 정확히 N사이클 보장)
+        for code in self._sell_cooldowns:
+            self._sell_cooldowns[code] -= 1
         expired_codes = [
-            code for code, remaining in self._sell_cooldowns.items() if remaining <= 1
+            code for code, remaining in self._sell_cooldowns.items() if remaining <= 0
         ]
         for code in expired_codes:
             del self._sell_cooldowns[code]
-        for code in self._sell_cooldowns:
-            self._sell_cooldowns[code] -= 1
 
         today = datetime.now().strftime("%Y-%m-%d")
 
@@ -197,6 +233,10 @@ class MonitorAgent(BaseAgent):
             stock_code = holding.get("stock_code", "")
 
             if stock_code in self._sell_cooldowns:
+                continue
+
+            # KIS 가격 갱신 실패 종목은 stale 가격으로 손절 판정 방지
+            if stock_code in self._stale_codes:
                 continue
 
             # 기본 손절/익절 체크
@@ -404,51 +444,126 @@ class MonitorAgent(BaseAgent):
     # ================================================================
 
     def _update_current_prices(self, portfolio: list[dict]):
-        """보유 종목 현재가를 병렬로 조회하여 DB 갱신.
+        """보유 종목 현재가를 순차 조회하여 DB 갱신 — G 옵션 통합.
 
-        종목별로 스레드를 띄워 동시에 조회하므로, 한 종목이 KIS 500에러로
-        30초 재시도 대기 중이어도 나머지 종목 조회는 그대로 진행된다.
-        yfinance fallback 가격(_source="yfinance")은 DB에 저장하지 않으며,
-        해당 종목의 손절 계산은 다음 사이클에서 KIS가 복구된 후 수행한다.
+        KIS API의 글로벌 rate_lock으로 어차피 직렬화되므로 ThreadPool 효과 없음 →
+        단순 루프로 처리. KIS 조회 실패(error 키 포함)는 DB에 저장하지 않으며,
+        다음 사이클에서 재시도한다.
+
+        G 옵션: 새 가격을 단순히 highest_price 로 덮어쓰지 않고, compute_g_logic 으로
+        tentative_high 임시 후보를 거쳐 N분 검증 후 승격시킨다. 단발 스파이크가
+        highest_price 를 오염시키는 것을 방지.
         """
         if self._kis is None:
             return
 
-        codes = [h.get("stock_code", "") for h in portfolio if h.get("stock_code", "")]
+        # portfolio dict 를 stock_code → row 로 인덱싱 (G 로직에 기존 상태 전달용)
+        holdings_by_code = {h.get("stock_code", ""): h for h in portfolio if h.get("stock_code", "")}
+        codes = list(holdings_by_code.keys())
         if not codes:
             return
 
-        prices = {}
-        skipped_yfinance = []
+        now = datetime.now()
+        stale: set[str] = set()
+        updated = 0
 
-        def _fetch(code: str) -> tuple[str, dict]:
-            return code, self._kis.get_current_price(code)
+        for code in codes:
+            try:
+                quote = self._kis.get_current_price(code)
+                if "error" in quote:
+                    stale.add(code)
+                    continue
+                price = quote.get("price", 0)
+                if price <= 0:
+                    stale.add(code)
+                    continue
 
-        with ThreadPoolExecutor(max_workers=len(codes)) as executor:
-            futures = {executor.submit(_fetch, code): code for code in codes}
-            for future in as_completed(futures):
-                code = futures[future]
-                try:
-                    _, quote = future.result()
-                    if quote.get("_source") == "yfinance":
-                        # KIS 5분 재시도 후에도 실패 → 손절 계산에 사용 금지
-                        skipped_yfinance.append(code)
-                        continue
-                    price = quote.get("price", 0)
-                    if price > 0:
-                        prices[code] = price
-                except Exception as e:
-                    logger.warning("[모니터링] 현재가 조회 실패 (%s): %s", code, e)
+                holding = holdings_by_code[code]
+                g_result = compute_g_logic(
+                    current_price=price,
+                    highest_price=holding.get("highest_price"),
+                    tentative_high=holding.get("tentative_high"),
+                    tentative_high_at=holding.get("tentative_high_at"),
+                    now=now,
+                )
+                self._db.update_portfolio_g_state(
+                    stock_code=code,
+                    current_price=price,
+                    highest_price=g_result.highest_price,
+                    tentative_high=g_result.tentative_high,
+                    tentative_high_at=g_result.tentative_high_at,
+                )
+                updated += 1
+            except Exception as e:
+                logger.warning("[모니터링] 현재가 조회 실패 (%s): %s", code, e)
+                stale.add(code)
 
-        if skipped_yfinance:
-            logger.warning(
-                "[모니터링] yfinance 가격 무시 (KIS 복구 대기 중): %s — 손절 계산 제외",
-                ", ".join(skipped_yfinance),
+        # 이번 사이클에서 갱신 실패한 종목만 stale로 마킹 (이전 사이클 상태는 덮어씀)
+        self._stale_codes = stale
+        if stale:
+            logger.warning("[모니터링] 가격 갱신 실패 %d종목 — 손절 판정 스킵 (다음 사이클 재시도)", len(stale))
+
+        if updated:
+            logger.debug("[모니터링] 현재가 갱신: %d종목", updated)
+
+        # H 옵션 — ATR 자동 충원 (사이클당 1종목, rate limit 보호)
+        # 신규 매수 직후 ATR 부재 또는 7일 stale 종목을 점진적으로 채움
+        self._refill_one_stale_atr(portfolio)
+
+    def _refill_one_stale_atr(self, portfolio: list[dict]):
+        """ATR 이 NULL 이거나 7일 이상 stale 인 종목 1건만 갱신.
+
+        매수 직후 ATR 자동 충원 + morning_pipeline 갱신 실패 종목 catch-up 역할.
+        사이클당 1건만 처리하여 1분 사이클 시간 부담 최소화.
+        """
+        if self._kis is None:
+            return
+
+        threshold = datetime.now() - timedelta(days=ATR_STALE_DAYS)
+        target = None
+        for h in portfolio:
+            stock_code = h.get("stock_code", "")
+            if not stock_code or stock_code in self._stale_codes:
+                continue
+            atr_at = h.get("atr_updated_at")
+            if not atr_at:
+                target = h
+                break
+            try:
+                last = datetime.strptime(atr_at, "%Y-%m-%d %H:%M:%S")
+                if last < threshold:
+                    target = h
+                    break
+            except (ValueError, TypeError):
+                target = h
+                break
+
+        if target is None:
+            return
+
+        stock_code = target["stock_code"]
+        stock_name = target.get("stock_name", stock_code)
+        try:
+            prices = self._kis.get_daily_prices(stock_code, days=30)
+            if not prices or len(prices) < 15:
+                logger.info(
+                    "[ATR 충원] %s(%s) 일봉 부족 (%d건) — base trailing 사용",
+                    stock_name, stock_code, len(prices) if prices else 0,
+                )
+                return
+            atr = compute_atr(prices, period=14)
+            if atr <= 0:
+                logger.warning("[ATR 충원] %s(%s) ATR 계산 실패", stock_name, stock_code)
+                return
+            current_price = target.get("current_price") or prices[-1].get("close", 0)
+            atr_ratio = compute_atr_ratio(atr, current_price)
+            self._db.update_portfolio_atr(stock_code, atr, atr_ratio)
+            logger.info(
+                "[ATR 충원] %s(%s) ATR=%d원, ratio=%.2f%%",
+                stock_name, stock_code, int(atr), atr_ratio * 100,
             )
-
-        if prices:
-            self._db.update_portfolio_prices(prices)
-            logger.info("[모니터링] 현재가 갱신: %d종목", len(prices))
+        except Exception as e:
+            logger.warning("[ATR 충원] %s(%s) 실패: %s", stock_name, stock_code, e)
 
     def _execute_sell(self, holding: dict, alert: dict) -> dict:
         """알림 트리거 시 즉시 매도"""

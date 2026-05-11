@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from config.settings import RiskConfig
+from core.atr_calculator import adjust_trailing_pct
 from core.database import Database
 
 logger = logging.getLogger(__name__)
@@ -139,6 +140,11 @@ class RiskGuard:
         - +10%~+15%: 고점 대비 -10%
         - +15%~+20%: 고점 대비 -8%
         - +20% 이상: 고점 대비 -8% (자동 익절 대체)
+
+        H 옵션 — ATR 통합:
+        atr_ratio 가 있으면 base_trailing 과 ATR×1.5 중 큰 값으로 확장.
+        변동성 큰 종목(코스닥 테마주)이 정상 일중 흔들림에 매도되는 것을 방지.
+        상한 15% 캡으로 손절선과의 정합성 유지.
         """
         highest_price = holding.get("highest_price") or holding.get("avg_price", 0)
         current_price = holding.get("current_price", 0)
@@ -154,14 +160,20 @@ class RiskGuard:
         profit_from_avg = (highest_price - avg_price) / avg_price
 
         # +10% 미만: 트레일링 미적용 (기본 손절에만 의존)
-        trailing_pct = None
+        base_trailing_pct = None
         for threshold, pct in self._TIERED_TRAILING:
             if profit_from_avg >= threshold:
-                trailing_pct = pct
+                base_trailing_pct = pct
                 break
 
-        if trailing_pct is None:
+        if base_trailing_pct is None:
             return None
+
+        # H 옵션 — ATR 기반 보정. atr_ratio 0/None 이면 base 그대로.
+        # ATR 자체는 매일 morning_pipeline 에서 갱신되며, monitor 자동 충원이 catch-up.
+        # stale 검증(atr_updated_at 7일)은 충원 단계에서 처리하므로 여기서는 ratio 만 본다.
+        atr_ratio = holding.get("atr_ratio") or 0
+        trailing_pct = adjust_trailing_pct(base_trailing_pct, atr_ratio)
 
         drawdown_from_high = (current_price - highest_price) / highest_price
 
@@ -174,6 +186,8 @@ class RiskGuard:
                 "current_price": current_price,
                 "drawdown_pct": drawdown_from_high,
                 "trailing_pct_used": trailing_pct,
+                "base_trailing_pct": base_trailing_pct,
+                "atr_ratio": atr_ratio,
                 "profit_from_avg": profit_from_avg,
             }
 

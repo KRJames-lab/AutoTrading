@@ -19,7 +19,6 @@ KIS_CURRENT_PRICE_KEYS = {
 }
 
 # pipeline.py:594 price_info.get("market_cap", 0)
-# trading.py:650  quote.get("_source") — yfinance fallback 전용
 # monitor.py: 현재가 갱신 시 price 키 사용
 CALLERS_CURRENT_PRICE_KEYS = {
     "market_cap",    # pipeline.py _collect_quant_metrics

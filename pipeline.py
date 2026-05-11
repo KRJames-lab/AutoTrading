@@ -355,6 +355,61 @@ class TradingPipeline:
             logger.error("[섹터 ETF] 전체 실패 — 기존 DB 데이터 보존")
 
     # ================================================================
+    # 보유 종목 ATR 갱신 (H 옵션 — 변동성 적응 트레일링)
+    # ================================================================
+
+    def _update_holdings_atr(self):
+        """보유 종목별 14일 ATR 계산 후 portfolio 에 저장.
+
+        매일 morning_pipeline 시작 직후 1회 실행. 각 종목당 KIS 일봉 30일 호출 1회.
+        실패한 종목은 기존 ATR 값 유지 (다음날 재시도 또는 monitor 자동 충원).
+        """
+        kis = self._kis
+        if not kis:
+            logger.warning("[ATR] KIS API 미초기화 — 갱신 건너뜀")
+            return
+
+        portfolio = self._db.get_portfolio()
+        if not portfolio:
+            logger.debug("[ATR] 보유 종목 없음 — 갱신 건너뜀")
+            return
+
+        from core.atr_calculator import compute_atr, compute_atr_ratio
+
+        success_count = 0
+        for h in portfolio:
+            stock_code = h.get("stock_code", "")
+            stock_name = h.get("stock_name", stock_code)
+            if not stock_code:
+                continue
+            try:
+                prices = kis.get_daily_prices(stock_code, days=30)
+                if not prices or len(prices) < 15:
+                    logger.info(
+                        "[ATR] %s(%s) 일봉 부족 (%d건) — base trailing 사용",
+                        stock_name, stock_code, len(prices) if prices else 0,
+                    )
+                    continue
+                atr = compute_atr(prices, period=14)
+                if atr <= 0:
+                    logger.warning(
+                        "[ATR] %s(%s) ATR 계산 실패 — 기존 값 유지", stock_name, stock_code,
+                    )
+                    continue
+                current_price = h.get("current_price") or prices[-1].get("close", 0)
+                atr_ratio = compute_atr_ratio(atr, current_price)
+                self._db.update_portfolio_atr(stock_code, atr, atr_ratio)
+                success_count += 1
+                logger.info(
+                    "[ATR] %s(%s) ATR=%d원, ratio=%.2f%%",
+                    stock_name, stock_code, int(atr), atr_ratio * 100,
+                )
+            except Exception as e:
+                logger.warning("[ATR] %s(%s) 갱신 실패 (계속): %s", stock_name, stock_code, e)
+
+        logger.info("[ATR] 보유 종목 ATR 갱신 완료: %d/%d", success_count, len(portfolio))
+
+    # ================================================================
     # 파이프라인 유틸리티: 테마 데이터 준비 + 정량 검증
     # ================================================================
 
@@ -824,6 +879,12 @@ class TradingPipeline:
         except Exception as e:
             logger.warning("[파이프라인] 잔고 스냅샷 실패 (계속 진행): %s", e)
 
+        # 0-3. 보유 종목 ATR 일일 갱신 (H 옵션 — 트레일링 변동성 적응)
+        try:
+            self._update_holdings_atr()
+        except Exception as e:
+            logger.warning("[파이프라인] ATR 갱신 실패 (계속 진행): %s", e)
+
         # 0. 레짐 분류 (정량, LLM 없음)
         regime = self._classify_current_regime()
         if regime:
@@ -1202,12 +1263,11 @@ class TradingPipeline:
         logger.info("[워치리스트] 미체결 항목 만료 처리 완료")
 
     def run_monitor(self):
-        """장중 모니터링 (5분 간격) + 워치리스트 진입 + DART 체크 + 이벤트 스캔"""
+        """장중 모니터링 (1분 간격) - 손절/트레일링/워치리스트 진입 (DART는 별도 cron)"""
         result = self._monitor.check(trading_agent=self._trading)
         alerts = result.data.get("alerts", [])
         sell_orders = result.data.get("sell_orders", [])
         watchlist_entries = result.data.get("watchlist_entries", [])
-        dart_actions = result.data.get("dart_actions", [])
 
         if alerts:
             logger.warning("[모니터링] 알림 %d건", len(alerts))
@@ -1215,9 +1275,15 @@ class TradingPipeline:
             logger.warning("[모니터링] 자동 매도 %d건", len(sell_orders))
         if watchlist_entries:
             logger.info("[모니터링] 워치리스트 진입 %d건", len(watchlist_entries))
-        if dart_actions:
-            logger.warning("[모니터링] DART 대응 %d건", len(dart_actions))
 
+        return result
+
+    def run_dart_check(self):
+        """DART 공시 체크 (5분 간격) - run_monitor와 분리된 cron 잡 전용"""
+        result = self._monitor.check_dart_only()
+        dart_actions = result.data.get("dart_actions", [])
+        if dart_actions:
+            logger.warning("[공시] DART 대응 %d건", len(dart_actions))
         return result
 
     def run_morning_report(self):

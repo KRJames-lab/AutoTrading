@@ -169,7 +169,7 @@ class ReportAgent(BaseAgent):
             "id": "intraday", "time": "09:00~15:30", "title": "장중 매매",
             "icon": "chart-line", "color": "#06b6d4",
             "agents": set(),
-            "report_types": {"WatchlistEntry"},
+            "report_types": {"WatchlistEntry", "AutoSell", "DartCheck", "PremarketFillCheck"},
         },
         {
             "id": "close", "time": "15:30", "title": "장 마감",

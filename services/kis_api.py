@@ -148,11 +148,11 @@ class KISApiService:
     # ================================================================
 
     def get_current_price(self, stock_code: str, use_cache: bool = True) -> dict:
-        """현재가 조회 (KIS 실패 시 30초 간격 재시도, 5분 후 yfinance fallback)
+        """현재가 조회 (실패 시 error dict 반환)
 
         use_cache=True(기본): 5초 이내 동일 종목 재조회 시 캐시 반환.
         use_cache=False: 캐시 무시하고 항상 API 호출.
-        yfinance fallback 시 결과에 _source="yfinance" 포함 → 손절 계산 금지.
+        실패 결과는 캐시하지 않아 다음 호출에서 즉시 재시도 가능.
         """
         if use_cache:
             with self._price_cache_lock:
@@ -164,23 +164,21 @@ class KISApiService:
 
         try:
             result = self._fetch_current_price(stock_code)
-        except Exception:
-            # KIS 30초 재시도 9회(≈5분) 모두 실패 → yfinance fallback
-            logger.warning("[KIS] 현재가 최종 실패 (%s) → yfinance fallback (손절 계산 제외)", stock_code)
-            result = self._fallback_price_yfinance(stock_code)
+        except Exception as e:
+            logger.warning("[KIS] 현재가 조회 최종 실패 (%s): %s", stock_code, e)
+            return {"stock_code": stock_code, "error": f"KIS 현재가 조회 실패: {e}"}
 
         with self._price_cache_lock:
             self._price_cache[stock_code] = (result, time.monotonic())
 
         return result
 
-    @retry_on_network_error(max_retries=9, base_delay=30.0, max_delay=30.0, wait_for_connection=False)
+    @retry_on_network_error(max_retries=3, base_delay=5.0, max_delay=5.0, wait_for_connection=False)
     def _fetch_current_price(self, stock_code: str) -> dict:
         """현재가 실제 API 호출 (캐시 없음).
 
-        500 등 서버 에러는 retry_on_network_error 데코레이터에 위임하여
-        30초 간격으로 최대 9회(≈5분) 재시도 후 예외를 발생시킨다.
-        최종 실패 처리는 get_current_price()에서 yfinance fallback으로 수행.
+        네트워크/서버 오류는 5초 간격으로 최대 3회 재시도 (총 약 15초)한 후 예외를 발생시킨다.
+        실패 처리는 get_current_price()에서 error dict 반환으로 수행.
         """
         try:
             self._wait_rate_limit()
@@ -197,10 +195,9 @@ class KISApiService:
 
             price = int(float(output.get("stck_prpr") or 0))
 
-            # 모의투자 서버가 200 OK인데 값이 0인 경우 (지수 등) → fallback
+            # 모의투자 서버가 200 OK인데 값이 0인 경우 (지수 등) → 재시도/실패 처리
             if price <= 0:
-                logger.warning("[KIS] 현재가 0 반환 (%s) → yfinance fallback", stock_code)
-                return self._fallback_price_yfinance(stock_code)
+                raise ValueError(f"KIS 현재가 0 반환 ({stock_code})")
 
             # hts_avls: HTS 시가총액 (억원 단위)
             market_cap = int(float(output.get("hts_avls") or 0))
@@ -218,75 +215,12 @@ class KISApiService:
                 "market_cap": market_cap,
             }
         except httpx.HTTPStatusError as e:
-            # 500 등 서버 에러 → retry 데코레이터에게 위임 (30초 후 재시도)
-            logger.warning("[KIS] 현재가 서버 에러 (%s): %s → 30초 후 재시도", stock_code, e)
+            # 500 등 서버 에러 → retry 데코레이터에게 위임 (5초 후 재시도)
+            logger.warning("[KIS] 현재가 서버 에러 (%s): %s → 5초 후 재시도", stock_code, e)
             raise
         except Exception as e:
-            logger.warning("[KIS] 현재가 조회 실패 (%s): %s → retry", stock_code, e)
+            logger.warning("[KIS] 현재가 조회 실패 (%s): %s → 재시도", stock_code, e)
             raise
-
-    # KIS 지수 코드 → yfinance 티커 매핑
-    _INDEX_TICKER_MAP = {
-        "0001": "^KS11",   # 코스피
-        "1001": "^KQ11",   # 코스닥
-        "2001": "^KS200",  # 코스피200
-    }
-
-    def _fallback_price_yfinance(self, stock_code: str) -> dict:
-        """yfinance로 현재가 조회 (KIS API 실패 시 대체)"""
-        try:
-            import yfinance as yf
-
-            # 지수 코드는 별도 매핑
-            index_ticker = self._INDEX_TICKER_MAP.get(stock_code)
-            if index_ticker:
-                return self._fetch_yfinance_ticker(yf, stock_code, index_ticker)
-
-            # 한국 종목: 6자리 코드 + .KS (코스피) 또는 .KQ (코스닥)
-            for suffix in [".KS", ".KQ"]:
-                result = self._fetch_yfinance_ticker(yf, stock_code, f"{stock_code}{suffix}")
-                if "error" not in result:
-                    return result
-
-            logger.warning("[KIS] yfinance fallback 실패 (%s): 가격 없음", stock_code)
-            return {"stock_code": stock_code, "error": "KIS+yfinance 모두 실패"}
-        except Exception as e:
-            logger.error("[KIS] yfinance fallback 오류 (%s): %s", stock_code, e)
-            return {"stock_code": stock_code, "error": f"KIS+yfinance 모두 실패: {e}"}
-
-    @staticmethod
-    def _fetch_yfinance_ticker(yf, stock_code: str, ticker_symbol: str) -> dict:
-        """yfinance 단일 티커 조회"""
-        try:
-            ticker = yf.Ticker(ticker_symbol)
-            info = ticker.fast_info
-            price = info.get("lastPrice", 0) or 0
-            # 지수는 소수점이 있을 수 있으므로 int 변환은 가격 > 100일 때만
-            price = int(price) if price > 100 else round(float(price), 2)
-            if price > 0:
-                prev = info.get("previousClose", 0) or 0
-                prev = int(prev) if prev > 100 else round(float(prev), 2)
-                change = price - prev if prev else 0
-                change_pct = change / prev if prev else 0
-                # 시가총액: yfinance는 원 단위 → 억원 변환
-                market_cap = int((info.get("marketCap", 0) or 0) / 100_000_000)
-                logger.info("[KIS] yfinance fallback 성공 (%s): %s", ticker_symbol, f"{price:,}")
-                return {
-                    "stock_code": stock_code,
-                    "price": price,
-                    "change": change,
-                    "change_pct": change_pct,
-                    "volume": int(info.get("lastVolume", 0) or 0),
-                    "high": int(info.get("dayHigh", 0) or 0) if info.get("dayHigh", 0) and info.get("dayHigh", 0) > 100 else round(float(info.get("dayHigh", 0) or 0), 2),
-                    "low": int(info.get("dayLow", 0) or 0) if info.get("dayLow", 0) and info.get("dayLow", 0) > 100 else round(float(info.get("dayLow", 0) or 0), 2),
-                    "open": int(info.get("open", 0) or 0) if info.get("open", 0) and info.get("open", 0) > 100 else round(float(info.get("open", 0) or 0), 2),
-                    "prev_close": prev,
-                    "market_cap": market_cap,
-                    "_source": "yfinance",
-                }
-        except Exception:
-            pass
-        return {"stock_code": stock_code, "error": f"yfinance {ticker_symbol} 실패"}
 
     @retry_on_network_error(max_retries=2, base_delay=3.0)
     def get_daily_prices(self, stock_code: str, days: int = 120) -> list[dict]:
@@ -1103,6 +1037,11 @@ class KISApiService:
             "ORD_DVSN": order_type,
             "ORD_QTY": str(quantity),
             "ORD_UNPR": str(price),
+            # 정규장(KRX) 명시 — NXT 자동 라우팅 차단.
+            # 시스템의 동시호가 로직(예상체결가 보정, ±5% 갭 검증)이
+            # 정규장 동시호가 메커니즘 가정으로 설계되어 있어 NXT 체결 시 안전망 무력화됨.
+            # 모의투자에서 진입 가격 결과 확인 후 NXT 허용으로 전환 가능.
+            "EXCG_ID_DVSN_CD": "KRX",
         }
 
         try:

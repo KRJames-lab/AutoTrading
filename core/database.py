@@ -308,6 +308,30 @@ class Database:
                     (guard_key,),
                 )
 
+            # 마이그레이션: portfolio 에 tentative_high, tentative_high_at 컬럼 추가
+            # - G 옵션(고점 확정 메커니즘) 지원: 새 고점 후보를 N분 검증 후 highest_price 로 승격
+            # - 단발 스파이크가 highest_price 를 오염시키는 것을 방지
+            # - 기존 portfolio row 는 NULL 로 시작 → 첫 가격 갱신 사이클에서 자연스럽게 채워짐
+            for col_def in ("tentative_high REAL", "tentative_high_at TEXT"):
+                try:
+                    conn.execute(f"ALTER TABLE portfolio ADD COLUMN {col_def}")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e).lower():
+                        raise
+
+            # 마이그레이션: portfolio 에 atr, atr_ratio, atr_updated_at 컬럼 추가
+            # - H 옵션(ATR 변동성 적응) 지원: 종목별 일일 변동성에 trailing_pct 비례 확장
+            # - atr: True Range 의 14일 Wilder 이동평균 (원화 절대값)
+            # - atr_ratio: atr / current_price (백분율 비교용)
+            # - atr_updated_at: 마지막 계산 시각 (7일 초과 stale 시 base trailing only)
+            # - NULL 로 시작 → morning_pipeline 또는 monitor 자동 충원으로 채워짐
+            for col_def in ("atr REAL", "atr_ratio REAL", "atr_updated_at TEXT"):
+                try:
+                    conn.execute(f"ALTER TABLE portfolio ADD COLUMN {col_def}")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e).lower():
+                        raise
+
     # ================================================================
     # agent_reports
     # ================================================================
@@ -461,7 +485,9 @@ class Database:
                        avg_price = excluded.avg_price,
                        quantity = excluded.quantity,
                        current_price = excluded.current_price,
-                       highest_price = MAX(COALESCE(portfolio.highest_price, 0), excluded.highest_price),
+                       -- highest_price 는 G 메커니즘이 monitor 사이클에서 검증 후 처리.
+                       -- 추가 매수 / 잔고 동기화에서 단순 MAX 패턴으로 덮어쓰면 단발 스파이크가
+                       -- 트레일링 발동가를 비정상적으로 끌어올리는 G 우회가 발생할 수 있어 제외함.
                        profit_pct = excluded.profit_pct,
                        updated_at = datetime('now', 'localtime')""",
                 (
@@ -481,7 +507,10 @@ class Database:
             conn.execute("DELETE FROM portfolio WHERE stock_code = ?", (stock_code,))
 
     def update_portfolio_prices(self, prices: dict[str, float]):
-        """현재가 일괄 갱신 (모니터링 시)
+        """현재가 일괄 갱신 (G 옵션 미적용 — 단순 highest_price MAX 패턴)
+
+        Note: 운영 모니터링에서는 update_portfolio_g_state 를 사용한다.
+        이 메서드는 G 로직을 우회하는 단순 가격 갱신 (테스트/유틸 용도).
 
         Args:
             prices: {"005930": 72000, "000660": 148000, ...}
@@ -497,6 +526,62 @@ class Database:
                        WHERE stock_code = ?""",
                     (price, price, price, code),
                 )
+
+    def update_portfolio_g_state(
+        self,
+        stock_code: str,
+        current_price: float,
+        highest_price: float,
+        tentative_high: float | None,
+        tentative_high_at: str | None,
+    ):
+        """G 옵션 — 가격 + tentative_high + highest_price 일괄 갱신.
+
+        compute_g_logic 의 결과를 그대로 받아 DB 에 반영한다.
+        - current_price: 이번 사이클 KIS 조회 가격
+        - highest_price: G 로직 결과 (승격 시 갱신, 아니면 기존 값)
+        - tentative_high, tentative_high_at: G 로직 결과 (승격/폐기 시 NULL, 유지 시 값)
+        """
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE portfolio SET
+                       current_price = ?,
+                       highest_price = ?,
+                       tentative_high = ?,
+                       tentative_high_at = ?,
+                       profit_pct = CASE WHEN avg_price > 0 THEN (? / avg_price) - 1 ELSE 0 END,
+                       updated_at = datetime('now', 'localtime')
+                   WHERE stock_code = ?""",
+                (
+                    current_price,
+                    highest_price,
+                    tentative_high,
+                    tentative_high_at,
+                    current_price,
+                    stock_code,
+                ),
+            )
+
+    def update_portfolio_atr(
+        self,
+        stock_code: str,
+        atr: float,
+        atr_ratio: float,
+    ):
+        """H 옵션 — 종목별 ATR 및 atr_ratio 갱신.
+
+        atr_updated_at 은 localtime 으로 자동 설정 (stale 판정용).
+        매일 morning_pipeline 또는 monitor 자동 충원에서 호출.
+        """
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE portfolio SET
+                       atr = ?,
+                       atr_ratio = ?,
+                       atr_updated_at = datetime('now', 'localtime')
+                   WHERE stock_code = ?""",
+                (atr, atr_ratio, stock_code),
+            )
 
     def get_portfolio(self) -> list[dict]:
         with self._connect() as conn:

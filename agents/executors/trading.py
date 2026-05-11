@@ -18,7 +18,7 @@ class TradingAgent(BaseAgent):
 
     아침 파이프라인: save_watchlist() → DB 저장만
     동시호가(08:30): execute_premarket_orders()
-    장중 모니터링: check_watchlist_entry() (5분마다)
+    장중 모니터링: check_watchlist_entry() (1분마다)
     """
 
     def __init__(
@@ -37,8 +37,9 @@ class TradingAgent(BaseAgent):
             self._kis = None
 
         # 종목별 주문 실패 횟수 (중복 주문 방지)
+        # 1분 주기 기준 — 15회 연속 실패 = 약 15분 후 단념 (주기 변경 시 함께 조정)
         self._order_fail_count: dict[str, int] = {}
-        self._MAX_ORDER_RETRIES = 3
+        self._MAX_ORDER_RETRIES = 15
 
     def reset_fail_counts(self):
         """재분석 후 실패 카운터 초기화 (새 목표가로 재시도 허용)"""
@@ -336,10 +337,16 @@ class TradingAgent(BaseAgent):
     def check_premarket_fills(self) -> list[dict]:
         """동시호가 주문 체결 확인 → 체결 반영 / 미체결 취소
 
-        09:05 첫 모니터링 사이클에서 호출.
+        1분 주기 모니터링에서 09:03 이후 첫 사이클에 처리.
         체결된 주문: 포트폴리오 반영 + FILLED
         미체결 주문: 취소 + PENDING 유지 (장중 진입으로 전환)
         """
+        # 09:03 이전이면 KIS가 동시호가 체결 결과를 아직 반영 못 했을 수 있음
+        # → 미체결로 오판해 취소 + 장중 재진입 시 중복 매수 위험 → 대기
+        now = datetime.now()
+        if now.hour == 9 and now.minute < 3:
+            return []
+
         raw = self._db.get_state("premarket_pending_orders")
         if not raw:
             return []
@@ -551,7 +558,7 @@ class TradingAgent(BaseAgent):
         return results
 
     # ================================================================
-    # 장중 워치리스트 진입 체크 (5분마다 모니터링에서 호출)
+    # 장중 워치리스트 진입 체크 (1분마다 모니터링에서 호출)
     # ================================================================
 
     def check_watchlist_entry(self) -> list[dict]:
@@ -804,7 +811,7 @@ class TradingAgent(BaseAgent):
                 # 두 가지 케이스 모두 EXPIRED 처리:
                 #   (a) target ≥ current → 매도 무의미
                 #   (b) target 무효 (None/bool/음수) → 다음 사이클에서도 같은 결과,
-                #       PENDING 잔류 시 5분 사이클마다 무한 재시도되어 자원 낭비
+                #       PENDING 잔류 시 모니터링 사이클마다 무한 재시도되어 자원 낭비
                 target_valid = (
                     isinstance(sell_target_pct, (int, float))
                     and not isinstance(sell_target_pct, bool)
@@ -875,14 +882,12 @@ class TradingAgent(BaseAgent):
         return result
 
     def get_current_price(self, stock_code: str) -> float:
-        """현재가 조회 (KIS 직접 조회만 사용, yfinance fallback은 무시)"""
+        """현재가 조회 (KIS 실패 시 0 반환, 다음 사이클에서 재시도)"""
         if not self._kis:
             return 0
         try:
             quote = self._kis.get_current_price(stock_code)
-            # yfinance fallback 가격은 장중 매매 판단에 부정확 → 스킵
-            if quote.get("_source") == "yfinance":
-                logger.warning("[매매] %s KIS 실패 → yfinance 가격 무시 (다음 사이클 재시도)", stock_code)
+            if "error" in quote:
                 return 0
             return quote.get("price", 0)
         except Exception as e:
@@ -906,13 +911,16 @@ class TradingAgent(BaseAgent):
 
         try:
             quote = self._kis.get_current_price(stock_code)
+            if "error" in quote:
+                logger.warning("[매매] 현재가 조회 실패 (%s): %s - 진입 SKIP (다음 사이클 재시도)", stock_name, quote.get("error"))
+                return {"passed": False, "reason": f"현재가 조회 실패: {quote.get('error', '')}"}
             current_price = quote.get("price", 0)
             if current_price <= 0:
-                logger.warning("[매매] 현재가 조회 실패 (%s) - 검증 건너뜀", stock_name)
-                return {"passed": True, "reason": "현재가 조회 실패"}
+                logger.warning("[매매] 현재가 0 (%s) - 진입 SKIP (다음 사이클 재시도)", stock_name)
+                return {"passed": False, "reason": "현재가 0 반환"}
         except Exception as e:
-            logger.warning("[매매] 현재가 조회 오류 (%s): %s - 검증 건너뜀", stock_name, e)
-            return {"passed": True, "reason": f"조회 오류: {e}"}
+            logger.warning("[매매] 현재가 조회 오류 (%s): %s - 진입 SKIP (다음 사이클 재시도)", stock_name, e)
+            return {"passed": False, "reason": f"조회 오류: {e}"}
 
         gap_pct = (current_price - target_price) / target_price
         max_gap = self._risk_guard._config.max_price_gap_pct
@@ -1038,9 +1046,10 @@ class TradingAgent(BaseAgent):
         if status == "EXECUTED":
             try:
                 quote = self._kis.get_current_price(stock_code)
-                filled_price = quote.get("price", 0)
-                if filled_price > 0:
-                    actual_price = filled_price
+                if "error" not in quote:
+                    filled_price = quote.get("price", 0)
+                    if filled_price > 0:
+                        actual_price = filled_price
             except Exception:
                 pass
 

@@ -149,6 +149,8 @@ _DAYTIME_JOB_IDS = (
     "watchlist_expiry",
     "market_monitor",
     "market_monitor_15",
+    "dart_monitor",
+    "dart_monitor_15",
     "report_generation",
 )
 
@@ -342,12 +344,13 @@ class TradingScheduler:
             name="워치리스트 만료",
         )
 
-        # 장중 모니터링 (09:05~15:25, 5분 간격) - 평일, 장중만
-        # hour 9-14: 매 5분, hour 15: 0~25분만 (15:30 장 마감 전까지)
+        # 장중 모니터링 (monitor_interval_minutes 간격) - 평일, 장중만
+        # hour 9-14: monitor_interval_minutes 단위, hour 15: 0~25분만 (15:30 장 마감 전까지)
+        interval = schedule.monitor_interval_minutes
         self._scheduler.add_job(
             lambda: _safe_run(self._pipeline.run_monitor, "장중 모니터링"),
             CronTrigger(
-                minute=f"*/{schedule.monitor_interval_minutes}",
+                minute=f"*/{interval}",
                 hour="9-14",
                 day_of_week="mon-fri",
             ),
@@ -357,12 +360,35 @@ class TradingScheduler:
         self._scheduler.add_job(
             lambda: _safe_run(self._pipeline.run_monitor, "장중 모니터링(15시)"),
             CronTrigger(
-                minute=f"0,5,10,15,20,25",
+                minute=f"0-25/{interval}",
                 hour="15",
                 day_of_week="mon-fri",
             ),
             id="market_monitor_15",
             name="장중 모니터링 (15:00~15:25)",
+        )
+
+        # DART 공시 체크 (5분 간격 고정) - 모니터링과 분리된 잡
+        # DART 외부 API 호출 빈도 제한이 있어 monitor_interval과 무관하게 5분 유지.
+        self._scheduler.add_job(
+            lambda: _safe_run(self._pipeline.run_dart_check, "DART 공시 체크"),
+            CronTrigger(
+                minute="*/5",
+                hour="9-14",
+                day_of_week="mon-fri",
+            ),
+            id="dart_monitor",
+            name="DART 공시 체크 (09~15시)",
+        )
+        self._scheduler.add_job(
+            lambda: _safe_run(self._pipeline.run_dart_check, "DART 공시 체크(15시)"),
+            CronTrigger(
+                minute="0-25/5",
+                hour="15",
+                day_of_week="mon-fri",
+            ),
+            id="dart_monitor_15",
+            name="DART 공시 체크 (15:00~15:25)",
         )
 
         # 보고서 생성 (16:00)

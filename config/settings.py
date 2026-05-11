@@ -26,7 +26,7 @@ class ScheduleConfig:
     market_open: str = "09:00"           # 장 시작, 매매 실행
     market_close: str = "15:30"          # 장 마감
     report_generation: str = "16:00"     # 보고서 생성
-    monitor_interval_minutes: int = 5    # 장중 모니터링 간격
+    monitor_interval_minutes: int = 1    # 장중 모니터링 간격 (1분 단위)
     premarket_order: str = "08:30"        # 동시호가 주문 시간
     morning_report: str = "08:40"         # 모닝 리포트 시간
     watchlist_expiry: str = "15:30"       # 워치리스트 만료 시간
