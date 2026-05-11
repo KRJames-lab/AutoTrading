@@ -278,6 +278,36 @@ class Database:
             except sqlite3.OperationalError:
                 pass
 
+            # 마이그레이션: type, sell_target_pct 컬럼 추가 (REDUCE 부분 매도 지원)
+            # - REDUCE 결정의 매니저 의도(잔존 목표 비중) 를 코드 수준에서 보존하기 위함
+            # - 기존 PENDING 워치리스트는 type 정보가 없어 안전하지 않으므로 1회만 EXPIRED 처리
+            #
+            # NOTE (트랜잭션 경계): _init_tables 의 첫 executescript 와 이후 ALTER 들은
+            # sqlite3 의 isolation_level 동작으로 인해 implicit commit 으로 끊어진다.
+            # 따라서 _init_tables 전체가 하나의 원자 트랜잭션은 아니다. ALTER 실패 후
+            # 가드 키 INSERT 만 성공하는 silent fail 시나리오를 막기 위해 ALTER 실패는
+            # 명시적으로 raise 하고, "duplicate column name" 메시지만 무시한다.
+            for col_def in ("type TEXT", "sell_target_pct REAL"):
+                try:
+                    conn.execute(f"ALTER TABLE watchlist ADD COLUMN {col_def}")
+                except sqlite3.OperationalError as e:
+                    # duplicate column name 외 (disk full, readonly, lock 등) 는 raise
+                    if "duplicate column" not in str(e).lower():
+                        raise
+            guard_key = "migration:type_column:expired_pending_v1"
+            already_done = conn.execute(
+                "SELECT value FROM pipeline_state WHERE key = ?", (guard_key,),
+            ).fetchone()
+            # 가드 키 존재 여부만 체크. value 의 truthiness 가 아니라 row 의 존재성.
+            if already_done is None:
+                conn.execute(
+                    "UPDATE watchlist SET status='EXPIRED' WHERE status='PENDING'"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO pipeline_state (key, value) VALUES (?, '1')",
+                    (guard_key,),
+                )
+
     # ================================================================
     # agent_reports
     # ================================================================
@@ -612,8 +642,9 @@ class Database:
                     """INSERT INTO watchlist
                        (date, stock_code, stock_name, action, entry_price, chase_limit,
                         cancel_below, take_profit_price, stop_loss_price, position_pct,
-                        split_ratio, split_trigger, pre_market, reason, status)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
+                        split_ratio, split_trigger, pre_market, reason,
+                        type, sell_target_pct, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
                     (
                         item["date"],
                         item["stock_code"],
@@ -629,6 +660,8 @@ class Database:
                         item.get("split_trigger", "IMMEDIATE"),
                         1 if item.get("pre_market") else 0,
                         item.get("reason", ""),
+                        item.get("type"),
+                        item.get("sell_target_pct"),
                     ),
                 )
 
@@ -664,8 +697,9 @@ class Database:
                     """INSERT INTO watchlist
                        (date, stock_code, stock_name, action, entry_price, chase_limit,
                         cancel_below, take_profit_price, stop_loss_price, position_pct,
-                        split_ratio, split_trigger, pre_market, reason, status)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
+                        split_ratio, split_trigger, pre_market, reason,
+                        type, sell_target_pct, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
                     (
                         item["date"],
                         item["stock_code"],
@@ -681,6 +715,8 @@ class Database:
                         item.get("split_trigger", "IMMEDIATE"),
                         1 if item.get("pre_market") else 0,
                         item.get("reason", ""),
+                        item.get("type"),
+                        item.get("sell_target_pct"),
                     ),
                 )
 
