@@ -70,24 +70,26 @@ def _normalize_swap_decisions(decisions: list[dict]) -> list[dict]:
 
 
 def _resolve_same_code_conflicts(decisions: list[dict]) -> list[dict]:
-    """같은 stock_code 에 EXIT 와 ADD 가 동시 존재할 때 EXIT 우선 (옵션 B).
+    """같은 stock_code 에 매도 결정(EXIT/REDUCE)과 ADD 가 동시 존재 시 ADD 제거.
 
-    매니저가 SWAP 양측에 같은 종목을 출력하는 모순 케이스 방어.
-    예) 셀트리온 청산 + 셀트리온 재매수 의도 → ADD 제거, 매도만 적용.
+    매니저가 SWAP 양측 모순 출력 또는 REDUCE + 피라미딩 ADD 모순 결정을
+    내린 경우 방어. 매도 신호를 우선하고 ADD 는 다음 사이클에 재결정 양도.
 
-    의도된 보수적 정책: 보유 청산 신호는 살리고 즉시 재매수는 차단.
-    다음 사이클에 매니저가 새 상황에서 ADD 를 다시 결정하도록 양도.
+    - EXIT + ADD: ADD 제거 (전량 청산 + 즉시 재매수는 모순)
+    - REDUCE + ADD: ADD 제거 (비중 축소 + 비중 확대 의도가 정반대)
+
+    의도된 보수적 정책: 매도 의도는 살리고, 같은 종목에 대한 즉시 추가매수는 차단.
     """
-    exit_codes = {
+    sell_codes = {
         d["stock_code"] for d in decisions
-        if d.get("type") == "EXIT" and d.get("stock_code")
+        if d.get("type") in ("EXIT", "REDUCE") and d.get("stock_code")
     }
     resolved: list[dict] = []
     for d in decisions:
-        if d.get("type") == "ADD" and d.get("stock_code") in exit_codes:
+        if d.get("type") == "ADD" and d.get("stock_code") in sell_codes:
             logger.warning(
-                "[리스크] 같은 stock_code=%s 에 EXIT+ADD 동시 존재 — "
-                "ADD 제거 (EXIT 우선 정책)",
+                "[리스크] 같은 stock_code=%s 에 매도(EXIT/REDUCE)+ADD 동시 존재 — "
+                "ADD 제거 (매도 신호 우선 정책)",
                 d.get("stock_code"),
             )
             continue

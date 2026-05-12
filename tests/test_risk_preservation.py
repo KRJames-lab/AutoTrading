@@ -197,6 +197,49 @@ class TestResolveSameCodeConflicts(unittest.TestCase):
         self.assertIn("EXIT", types)
         self.assertIn("REDUCE", types)
 
+    def test_same_code_reduce_and_add_keeps_reduce_only(self):
+        """같은 stock_code 의 REDUCE+ADD → REDUCE 만 살아남고 ADD 제거.
+
+        피라미딩 도입 후 발생 가능한 모순 케이스: 매니저가 같은 종목에
+        REDUCE(비중 축소)와 ADD(피라미딩, 비중 확대)를 동시 출력. 의도가 정반대이므로
+        REDUCE 우선 (매도 신호 보존) + 다음 사이클에 매니저가 새 상황에서 ADD 재결정.
+        """
+        decisions = [
+            {"type": "REDUCE", "stock_code": "068270",
+             "stock_name": "셀트리온", "position_pct": 0.10},
+            {"type": "ADD", "stock_code": "068270",
+             "stock_name": "셀트리온", "position_pct": 0.25},
+        ]
+        resolved = _resolve_same_code_conflicts(decisions)
+        types = [d["type"] for d in resolved]
+        self.assertEqual(types, ["REDUCE"],
+                         f"REDUCE 만 남아야 함 (got {types})")
+        self.assertEqual(resolved[0]["stock_code"], "068270")
+
+    def test_reduce_different_code_add_passes_through(self):
+        """서로 다른 stock_code 의 REDUCE+ADD 는 그대로 통과 (정상 케이스)"""
+        decisions = [
+            {"type": "REDUCE", "stock_code": "068270", "position_pct": 0.10},
+            {"type": "ADD", "stock_code": "042700", "position_pct": 0.20},
+        ]
+        resolved = _resolve_same_code_conflicts(decisions)
+        self.assertEqual(len(resolved), 2)
+        codes = {d["stock_code"] for d in resolved}
+        self.assertEqual(codes, {"068270", "042700"})
+
+    def test_exit_and_reduce_both_block_add(self):
+        """EXIT + REDUCE + ADD 같은 종목 → 둘 다 ADD 제거 (EXIT 와 REDUCE 모두 유지)."""
+        decisions = [
+            {"type": "EXIT", "stock_code": "068270"},
+            {"type": "REDUCE", "stock_code": "068270", "position_pct": 0.05},
+            {"type": "ADD", "stock_code": "068270", "position_pct": 0.20},
+        ]
+        resolved = _resolve_same_code_conflicts(decisions)
+        types = [d["type"] for d in resolved]
+        self.assertNotIn("ADD", types, "ADD 가 제거되어야 함")
+        self.assertIn("EXIT", types)
+        self.assertIn("REDUCE", types)
+
 
 class TestBuildFinalDecisionsTypeRestriction(unittest.TestCase):
     """adjustments 는 ADD type 에만 적용 (REDUCE/EXIT/HOLD/SKIP 는 매니저 결정 보존)"""

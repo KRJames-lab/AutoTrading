@@ -446,3 +446,131 @@ class TestCheckWatchlistEntryInsufficientFund:
             assert "FILLED" not in args, (
                 f"FAILED 인데 FILLED 로 마킹됨 (회귀): {args}"
             )
+
+
+class TestCalcQuantityPyramiding:
+    """_calc_quantity() 피라미딩 시나리오 — 현재 보유 비중 차감.
+
+    position_pct 의미 통일 (총 목표 비중):
+    - 신규 ADD (보유 0): current_pct=0 → target_pct 만큼 매수 (기존 동작 동일)
+    - 피라미딩 ADD: (target_pct - current_pct) 만큼만 추가 매수
+    - 이미 목표 이상 보유: 0 반환
+
+    Why: 매니저가 "이 종목을 25% 로 만들고 싶다" 결정 시 코드가 단순히
+         total_asset × 0.25 만 추가 매수하면 기존 보유(15%)와 합쳐 40% → 한도 초과.
+         REDUCE 의 sell_target_pct ("잔존 목표 비중") 와 동일하게 "최종 상태"로 통일.
+    """
+
+    def _calc(self, item, portfolio=None, total_asset=30_000_000):
+        agent = _make_trading_agent(
+            portfolio=portfolio or [],
+            daily_summary={"total_asset": total_asset},
+        )
+        from agents.executors.trading import TradingAgent
+        return TradingAgent._calc_quantity(agent, item)
+
+    def test_pyramiding_partial_addition(self):
+        """현재 15% 보유 → target 25% → 추가 10% 만 매수.
+
+        보유 45000주 × 100원 = 4.5M (총 30M 의 15%).
+        target 25% → 추가 매수 비중 10% → 3M / 100원 = 30000주.
+        """
+        portfolio = [{
+            "stock_code": "001", "stock_name": "TestStock",
+            "quantity": 45000, "avg_price": 100, "current_price": 100,
+        }]
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.25,
+        }
+        qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        assert qty == 30000, (
+            f"피라미딩 추가 매수 수량 오차 (expected 30000, got {qty})"
+        )
+
+    def test_pyramiding_already_at_target(self):
+        """이미 target 비중에 도달 → 0 반환."""
+        portfolio = [{
+            "stock_code": "001", "stock_name": "TestStock",
+            "quantity": 60000, "avg_price": 100, "current_price": 100,
+        }]
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.20,
+        }
+        # current_pct = 60000 × 100 / 30M = 0.20 = target
+        qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        assert qty == 0, f"target 도달 — 매수 불필요 (got {qty})"
+
+    def test_pyramiding_already_above_target(self):
+        """이미 target 비중 초과 → 0 반환 (가격 상승 등으로 비중 자연 증가 케이스)."""
+        portfolio = [{
+            "stock_code": "001", "stock_name": "TestStock",
+            "quantity": 90000, "avg_price": 100, "current_price": 100,
+        }]
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.25,
+        }
+        # current_pct = 90000 × 100 / 30M = 0.30 > target 0.25
+        qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        assert qty == 0
+
+    def test_new_buy_no_holding_full_target(self):
+        """신규 ADD (보유 0): target_pct 만큼 매수 — 기존 동작 회귀 방지."""
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.20,
+        }
+        # 30M × 0.20 / 100 = 60000
+        qty = self._calc(item, portfolio=[], total_asset=30_000_000)
+        assert qty == 60000
+
+    def test_pyramiding_uses_current_price(self):
+        """현재 보유 비중 계산은 current_price 기준 (avg_price 아님).
+
+        보유 종목 가격이 올라 비중이 자연 증가한 경우 정확히 반영.
+        """
+        portfolio = [{
+            "stock_code": "001", "stock_name": "TestStock",
+            "quantity": 30000, "avg_price": 100, "current_price": 200,
+        }]
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 200, "position_pct": 0.25,
+        }
+        # current_pct (current_price 기준) = 30000 × 200 / 30M = 0.20
+        # (avg_price 기준이면 0.10 으로 잘못 계산됨)
+        # target - current = 0.05 → 30M × 0.05 / 200 = 7500
+        qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        assert qty == 7500
+
+    def test_pyramiding_partial_fill_deduction(self):
+        """피라미딩에서도 first_fill_qty 차감 동작 (동시호가 부분체결 보존)."""
+        portfolio = [{
+            "stock_code": "001", "quantity": 45000,
+            "avg_price": 100, "current_price": 100,
+        }]
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.25,
+            "first_fill_qty": 10000,
+        }
+        # 추가 매수 30000주 - 동시호가 부분체결 10000주 = 20000주
+        qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        assert qty == 20000
+
+    def test_pyramiding_falls_back_to_current_price_when_avg_only(self):
+        """current_price 가 None 인 경우 avg_price 로 fallback (sell_calculator 동형성)."""
+        portfolio = [{
+            "stock_code": "001", "quantity": 45000,
+            "avg_price": 100, "current_price": None,
+        }]
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.25,
+        }
+        # current_pct = 45000 × 100 / 30M = 0.15 (avg_price 사용)
+        # target - current = 0.10 → 30M × 0.10 / 100 = 30000
+        qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        assert qty == 30000

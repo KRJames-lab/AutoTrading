@@ -717,29 +717,82 @@ class TradingAgent(BaseAgent):
     _DEFAULT_POSITION_PCT = 0.10
 
     def _calc_quantity(self, item: dict) -> int:
-        """BUY: position_pct 기반 수량 계산 / SELL: type 별 분기"""
+        """BUY: position_pct 기반 수량 계산 / SELL: type 별 분기.
+
+        position_pct 의미: "총 목표 비중" (REDUCE 의 sell_target_pct 와 동일한 "최종 상태").
+        - 신규 ADD (보유 0): target_pct 만큼 매수
+        - 피라미딩 ADD (보유 있음): (target_pct - current_pct) 만큼만 추가 매수
+        - 이미 목표 이상 보유: 0 반환
+
+        current_pct 계산은 current_price 우선, 없으면 avg_price (sell_calculator 와 동형).
+        """
         action = item.get("action", "")
         if action == "SELL":
             return self._calc_sell_quantity(item)
 
         stock_code = item.get("stock_code", "")
-        position_pct = item.get("position_pct", self._DEFAULT_POSITION_PCT)
+        target_pct = item.get("position_pct", self._DEFAULT_POSITION_PCT)
         entry_price = item.get("entry_price", 0)
+        stock_name = item.get("stock_name", stock_code)
 
         if entry_price <= 0:
             return 0
 
         summary = self._db.get_daily_summary()
         total_asset = summary.get("total_asset", 30_000_000) if summary else 30_000_000
-        total_amount = total_asset * position_pct
-        target_qty = max(1, int(total_amount / entry_price))
+
+        # 현재 보유 금액 계산 (피라미딩 차감용). 신규 진입은 0.
+        # 부동소수점 누적 오차 회피: target_amount - current_value 로 직접 계산
+        # (target_pct - current_pct 후 곱셈하면 0.05 가 0.0499999... 로 굳어짐)
+        try:
+            portfolio = self._db.get_portfolio()
+        except Exception as e:
+            logger.warning(
+                "[수량계산] %s 보유 조회 실패 (%s) — 신규 진입으로 간주", stock_name, e,
+            )
+            portfolio = []
+        existing = next(
+            (h for h in portfolio if h.get("stock_code") == stock_code), None,
+        )
+        current_value = 0
+        if existing:
+            price = existing.get("current_price") or existing.get("avg_price") or 0
+            quantity = existing.get("quantity", 0) or 0
+            if price > 0:
+                current_value = price * quantity
+
+        target_amount = total_asset * target_pct
+        additional_amount = target_amount - current_value
+        if additional_amount <= 0:
+            current_pct_log = (
+                current_value / total_asset if total_asset > 0 else 0
+            )
+            logger.info(
+                "[수량계산] %s 이미 목표 비중 도달 (현재 %.2f%% ≥ 목표 %.2f%%) — 매수 0",
+                stock_name, current_pct_log * 100, target_pct * 100,
+            )
+            return 0
+
+        target_qty = max(1, int(additional_amount / entry_price))
+
+        if current_value > 0:
+            current_pct_log = (
+                current_value / total_asset if total_asset > 0 else 0
+            )
+            additional_pct_log = target_pct - current_pct_log
+            logger.info(
+                "[수량계산] %s 피라미딩: 현재 %.2f%% → 목표 %.2f%% "
+                "(추가 %.2f%%, %d주)",
+                stock_name, current_pct_log * 100, target_pct * 100,
+                additional_pct_log * 100, target_qty,
+            )
 
         # 부분체결 수량 차감 (동시호가에서 이미 체결된 분)
         already_filled = item.get("first_fill_qty") or 0
         if already_filled > 0:
             remaining = target_qty - already_filled
             if remaining <= 0:
-                logger.info("[수량계산] %s 이미 %d주 체결 — 추가 매수 불필요", item.get("stock_name", ""), already_filled)
+                logger.info("[수량계산] %s 이미 %d주 체결 — 추가 매수 불필요", stock_name, already_filled)
                 return 0
             return remaining
 
