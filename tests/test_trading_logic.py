@@ -14,6 +14,9 @@ def _make_trading_agent(portfolio=None, daily_summary=None):
     obj._order_fail_count = {}
     obj._MAX_ORDER_RETRIES = 3
     obj._DEFAULT_POSITION_PCT = 0.10
+    # INSUFFICIENT_FUND 별도 카운터 (테스트 격리: 작은 값 사용 가능)
+    obj._insufficient_fund_count = {}
+    obj._MAX_INSUFFICIENT_FUND_RETRIES = 30
 
     db = MagicMock()
     db.get_portfolio.return_value = portfolio or []
@@ -413,13 +416,20 @@ class TestCheckWatchlistEntryInsufficientFund:
                 f"BUY 재시도 안 되는 버그: {args}"
             )
 
-    def test_insufficient_fund_increments_fail_count(self):
-        """INSUFFICIENT_FUND → fail_count 증가 (FAILED/GAP_REJECTED 와 동일 처리)."""
+    def test_insufficient_fund_increments_separate_counter(self):
+        """INSUFFICIENT_FUND → _insufficient_fund_count 증가 (_order_fail_count 영향 X).
+
+        정책 변경 (2026-05-12): INSUFFICIENT_FUND 는 "타이밍 문제"이므로 일반 실패
+        카운터와 분리. 자세한 검증은 TestCheckWatchlistEntryInsufficientFundCounter 참고.
+        """
         from agents.executors.trading import TradingAgent
         agent = self._setup("INSUFFICIENT_FUND")
         TradingAgent.check_watchlist_entry(agent)
-        assert agent._order_fail_count.get("005930", 0) > 0, (
-            "INSUFFICIENT_FUND → fail_count 증가해야 함"
+        assert agent._insufficient_fund_count.get("005930", 0) > 0, (
+            "INSUFFICIENT_FUND → _insufficient_fund_count 증가해야 함"
+        )
+        assert agent._order_fail_count.get("005930", 0) == 0, (
+            "INSUFFICIENT_FUND 가 _order_fail_count 에 영향 주면 안 됨"
         )
 
     def test_executed_status_still_marks_filled(self):
@@ -545,10 +555,18 @@ class TestCalcQuantityPyramiding:
         qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
         assert qty == 7500
 
-    def test_pyramiding_partial_fill_deduction(self):
-        """피라미딩에서도 first_fill_qty 차감 동작 (동시호가 부분체결 보존)."""
+    def test_pyramiding_partial_fill_NOT_double_deducted(self):
+        """피라미딩 + first_fill_qty: 이중 차감 방지 (portfolio 가 이미 반영됨).
+
+        시스템 실제 동작: 동시호가 부분 체결 시 `_update_portfolio_after_buy` 가
+        즉시 호출되어 portfolio DB 에 반영됨 (trading.py:411). 따라서 보유 45000주에
+        first_fill 10000 이 이미 포함되어 있음.
+
+        이중 차감하면 (30000 - 10000 = 20000) 10000주 부족 매수 → 버그.
+        올바른 동작: first_fill_qty 차감 없이 30000주 매수 (portfolio 기반 계산만).
+        """
         portfolio = [{
-            "stock_code": "001", "quantity": 45000,
+            "stock_code": "001", "quantity": 45000,  # first_fill 10000 이미 포함
             "avg_price": 100, "current_price": 100,
         }]
         item = {
@@ -556,9 +574,10 @@ class TestCalcQuantityPyramiding:
             "entry_price": 100, "position_pct": 0.25,
             "first_fill_qty": 10000,
         }
-        # 추가 매수 30000주 - 동시호가 부분체결 10000주 = 20000주
         qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
-        assert qty == 20000
+        # 보유 비중 = 45000×100/30M = 0.15, target 0.25, additional 0.10 → 30000주
+        # first_fill 추가 차감 없음 (피라미딩 경로)
+        assert qty == 30000
 
     def test_pyramiding_falls_back_to_current_price_when_avg_only(self):
         """current_price 가 None 인 경우 avg_price 로 fallback (sell_calculator 동형성)."""
@@ -574,3 +593,242 @@ class TestCalcQuantityPyramiding:
         # target - current = 0.10 → 30M × 0.10 / 100 = 30000
         qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
         assert qty == 30000
+
+
+class TestCalcQuantityReviewFollowup:
+    """리뷰 후속 fix 검증.
+
+    원인: 피라미딩 도입 시 _calc_quantity 에 get_portfolio() 차감을 추가했으나
+          - 동시호가 부분 체결로 portfolio 가 이미 first_fill_qty 만큼 반영됨
+          - 그 위에 first_fill_qty 추가 차감 → 이중 차감 (5주~100주 부족 매수)
+          - total_asset=0 일 때 fallback 작동 안 함 (.get("k", default)이 0 반환)
+          - get_portfolio() 실패 시 fallback 동작 미검증
+    """
+
+    def _calc(self, item, portfolio=None, total_asset=30_000_000, portfolio_raises=False):
+        agent = _make_trading_agent(
+            portfolio=portfolio or [],
+            daily_summary={"total_asset": total_asset},
+        )
+        if portfolio_raises:
+            agent._db.get_portfolio = MagicMock(side_effect=Exception("DB 연결 실패"))
+        from agents.executors.trading import TradingAgent
+        return TradingAgent._calc_quantity(agent, item)
+
+    # ==================== #1 이중 차감 fix ====================
+
+    def test_pyramiding_skips_first_fill_deduction(self):
+        """피라미딩 (current_value > 0) 시 first_fill_qty 차감을 건너뛴다.
+
+        시나리오: 보유 100주 (current_value=10000), target 20% (target_amount=6M),
+                 first_fill_qty=100 (동시호가 부분 체결, 이미 portfolio 에 반영됨).
+
+        - additional_amount = 6_000_000 - 10000 = 5_990_000
+        - target_qty = 5_990_000 / 100 = 59900 (이미 100주 부분 체결 반영)
+        - first_fill_qty 추가 차감 X → 정확히 59900 매수
+        """
+        portfolio = [{
+            "stock_code": "001", "quantity": 100,
+            "avg_price": 100, "current_price": 100,
+        }]
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.20,
+            "first_fill_qty": 100,  # 동시호가 부분 체결 (이미 portfolio 반영)
+        }
+        qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        assert qty == 59900, (
+            f"피라미딩 이중 차감 fix — 정답 59900, 버그 결과 59800 (got {qty})"
+        )
+
+    def test_new_buy_still_deducts_first_fill_qty(self):
+        """신규 ADD (current_value=0) 시 first_fill_qty 차감 유지 (회귀 방지).
+
+        portfolio 가 비어 있으면 동시호가 체결분이 DB 에 반영되지 않은 상태로
+        간주 (보유 0 → first_fill 차감 필요).
+        """
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.20,
+            "first_fill_qty": 100,
+        }
+        # 신규: target_qty = 6M / 100 = 60000, first_fill 차감 후 59900
+        qty = self._calc(item, portfolio=[], total_asset=30_000_000)
+        assert qty == 59900
+
+    # ==================== #2 total_asset=0 fallback ====================
+
+    def test_total_asset_zero_falls_back_to_default(self):
+        """summary.total_asset=0 시 30M fallback 적용 (BUY 차단 안 됨).
+
+        .get("k", default) 는 키 존재 + 값 0 인 경우 0 을 반환하므로 명시적 분기 필요.
+        """
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.20,
+        }
+        # total_asset=0 인데도 30M 기본값으로 60000 주 매수
+        qty = self._calc(item, portfolio=[], total_asset=0)
+        assert qty == 60000, (
+            f"total_asset=0 fallback 작동 — 정답 60000 (got {qty})"
+        )
+
+    # ==================== #4 get_portfolio 실패 fallback ====================
+
+    def test_calc_quantity_portfolio_query_failure_falls_back(self):
+        """get_portfolio() 예외 시 신규 진입으로 간주 (보유 0)."""
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.20,
+        }
+        # DB 예외 → portfolio=[] fallback → 60000 매수
+        qty = self._calc(
+            item, portfolio=[], total_asset=30_000_000, portfolio_raises=True,
+        )
+        assert qty == 60000
+
+    # ==================== get_portfolio 캐싱 (parameter 전달) ====================
+
+    def test_calc_quantity_accepts_portfolio_parameter(self):
+        """_calc_quantity 가 portfolio 파라미터로 받은 데이터를 사용 (캐싱 지원).
+
+        파라미터로 받은 portfolio 가 우선, DB 조회 안 함.
+        """
+        from agents.executors.trading import TradingAgent
+        agent = _make_trading_agent(
+            portfolio=[],  # DB 는 빈 응답
+            daily_summary={"total_asset": 30_000_000},
+        )
+        agent._db.get_portfolio = MagicMock(side_effect=Exception("호출되면 안 됨"))
+
+        cached_portfolio = [{
+            "stock_code": "001", "quantity": 100,
+            "avg_price": 100, "current_price": 100,
+        }]
+        item = {
+            "action": "BUY", "stock_code": "001",
+            "entry_price": 100, "position_pct": 0.20,
+        }
+        # 파라미터 portfolio 사용 → 보유 비중 = 100*100/30M ≈ 0.000333
+        # additional = 6M - 10000 = 5_990_000 → 59900 주
+        qty = TradingAgent._calc_quantity(agent, item, portfolio=cached_portfolio)
+        assert qty == 59900
+        assert not agent._db.get_portfolio.called, (
+            "portfolio 파라미터가 있으면 DB 조회 안 해야 함"
+        )
+
+
+class TestCheckWatchlistEntryInsufficientFundCounter:
+    """리뷰 후속 fix: INSUFFICIENT_FUND 별도 카운터 + 30회 한도.
+
+    원인: INSUFFICIENT_FUND 는 "실패"가 아니라 "타이밍 문제" (SELL 체결 대기).
+          기존 _FAIL_STATES 에 포함되어 fail_count 소진 → 15회 시 영구 FAILED.
+          SELL 체결 지연 시 BUY 가 자금 생겨도 차단됨.
+
+    수정: INSUFFICIENT_FUND 전용 _insufficient_fund_count + _MAX_INSUFFICIENT_FUND_RETRIES=30.
+    """
+
+    def _setup_with_counters(self, exec_status: str, order_fail=0, insf_fail=0):
+        agent = _make_trading_agent(
+            portfolio=[],
+            daily_summary={"total_asset": 30_000_000},
+        )
+        agent._order_fail_count = {"005930": order_fail} if order_fail else {}
+        # 신규 카운터 (코드에 _insufficient_fund_count 추가 예정)
+        agent._insufficient_fund_count = (
+            {"005930": insf_fail} if insf_fail else {}
+        )
+        agent._MAX_INSUFFICIENT_FUND_RETRIES = 30
+
+        agent._db.get_active_watchlist.return_value = [{
+            "stock_code": "005930",
+            "stock_name": "삼성전자",
+            "action": "BUY",
+            "type": "ADD",
+            "entry_price": 70_000,
+            "chase_limit": 73_500,
+            "cancel_below": 66_500,
+            "position_pct": 0.20,
+            "status": "PENDING",
+            "first_fill_qty": 0,
+        }]
+
+        agent.check_premarket_fills = MagicMock(return_value=[])
+        agent.get_current_price = MagicMock(return_value=70_000)
+        agent._execute_single_trade = MagicMock(return_value={
+            "stock_code": "005930", "stock_name": "삼성전자",
+            "action": "BUY", "price": 70_000, "quantity": 85,
+            "status": exec_status, "message": "",
+        })
+        agent._update_portfolio_after_buy = MagicMock()
+        agent._update_portfolio_after_sell = MagicMock()
+        agent._db.update_watchlist_status = MagicMock()
+        agent._db.save_agent_report = MagicMock()
+        tx = MagicMock()
+        tx.__enter__ = MagicMock(return_value=None)
+        tx.__exit__ = MagicMock(return_value=False)
+        agent._db.transaction = MagicMock(return_value=tx)
+        return agent
+
+    def test_insufficient_fund_uses_separate_counter(self):
+        """INSUFFICIENT_FUND → _insufficient_fund_count 증가, _order_fail_count 영향 X."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup_with_counters("INSUFFICIENT_FUND")
+        TradingAgent.check_watchlist_entry(agent)
+        assert agent._insufficient_fund_count.get("005930", 0) == 1, (
+            "INSUFFICIENT_FUND 별도 카운터 증가해야 함"
+        )
+        assert agent._order_fail_count.get("005930", 0) == 0, (
+            "INSUFFICIENT_FUND 가 _order_fail_count 영향 주면 안 됨"
+        )
+
+    def test_failed_uses_order_fail_count(self):
+        """FAILED → _order_fail_count 증가, _insufficient_fund_count 영향 X (회귀 방지)."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup_with_counters("FAILED")
+        TradingAgent.check_watchlist_entry(agent)
+        assert agent._order_fail_count.get("005930", 0) == 1
+        assert agent._insufficient_fund_count.get("005930", 0) == 0
+
+    def test_insufficient_fund_30_consecutive_marks_failed(self):
+        """INSUFFICIENT_FUND 30회 누적 → FAILED 마킹 + 더 이상 주문 시도 안 함."""
+        from agents.executors.trading import TradingAgent
+        # 이미 30회 누적 상태
+        agent = self._setup_with_counters("INSUFFICIENT_FUND", insf_fail=30)
+        TradingAgent.check_watchlist_entry(agent)
+
+        filled_marked = any(
+            "FAILED" in c.args
+            for c in agent._db.update_watchlist_status.call_args_list
+        )
+        assert filled_marked, "30회 누적 시 FAILED 로 마킹되어야 함"
+        assert not agent._execute_single_trade.called, (
+            "한도 초과 후 추가 주문 시도 없어야 함"
+        )
+
+    def test_order_fail_15_still_marks_failed(self):
+        """일반 FAILED 15회 한도는 유지 (회귀 방지)."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup_with_counters("FAILED", order_fail=15)
+        TradingAgent.check_watchlist_entry(agent)
+        filled_marked = any(
+            "FAILED" in c.args
+            for c in agent._db.update_watchlist_status.call_args_list
+        )
+        assert filled_marked, "FAILED 15회 누적 시 마킹되어야 함 (기존 동작)"
+
+
+class TestManagerPromptPyramidingConvention:
+    """매니저 프롬프트에 PYRAMIDING reason 컨벤션이 포함되어 있는지 검증.
+
+    프롬프트 변경에 대한 회귀 방지 (LOW 우선순위지만 단순한 문자열 검증).
+    """
+
+    def test_role_prompt_includes_pyramiding_section(self):
+        from agents.analysts.theme_portfolio_manager import ThemePortfolioManager
+        mgr = ThemePortfolioManager(MagicMock(), MagicMock())
+        prompt = mgr.role_prompt
+        assert "피라미딩 가이드" in prompt, "피라미딩 가이드 섹션 누락"
+        assert "PYRAMIDING:" in prompt, "PYRAMIDING reason 컨벤션 누락"
+        assert "확신도" in prompt, "확신도 판단 기준 누락"
+        assert "분산 정도 가이드" in prompt, "분산 정도 가이드 섹션 누락"

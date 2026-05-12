@@ -41,11 +41,22 @@ class TradingAgent(BaseAgent):
         self._order_fail_count: dict[str, int] = {}
         self._MAX_ORDER_RETRIES = 15
 
+        # INSUFFICIENT_FUND 전용 카운터 (타이밍 문제이므로 일반 실패와 분리)
+        # SWAP/REDUCE+ADD 시나리오에서 SELL 체결 지연 시 30분(=30회)까지 PENDING 유지.
+        # 그 이상 자금이 안 생기면 시스템 이상으로 판단하여 FAILED 마킹.
+        self._insufficient_fund_count: dict[str, int] = {}
+        self._MAX_INSUFFICIENT_FUND_RETRIES = 30
+
     def reset_fail_counts(self):
         """재분석 후 실패 카운터 초기화 (새 목표가로 재시도 허용)"""
-        if self._order_fail_count:
-            logger.info("[매매] 실패 카운터 초기화: %d건", len(self._order_fail_count))
+        total = len(self._order_fail_count) + len(self._insufficient_fund_count)
+        if total:
+            logger.info(
+                "[매매] 실패 카운터 초기화: order=%d, insufficient_fund=%d",
+                len(self._order_fail_count), len(self._insufficient_fund_count),
+            )
             self._order_fail_count.clear()
+            self._insufficient_fund_count.clear()
 
     def reconcile_orders(self):
         """시스템 시작 시 미정산 주문 정리
@@ -574,6 +585,13 @@ class TradingAgent(BaseAgent):
 
         executions = list(premarket_results)
 
+        # 사이클당 portfolio 1회 fetch (BUY 종목마다 반복 호출 방지 + 동일 사이클 내 일관성 보장)
+        try:
+            portfolio_cache = self._db.get_portfolio()
+        except Exception as e:
+            logger.warning("[워치리스트] portfolio 사전 조회 실패 — 빈 리스트 fallback: %s", e)
+            portfolio_cache = []
+
         for item in active_items:
             stock_code = item["stock_code"]
             stock_name = item["stock_name"]
@@ -589,18 +607,25 @@ class TradingAgent(BaseAgent):
 
             signal = self._check_entry_condition(item, current_price)
             if signal == "ENTER":
-                # 재시도 제한: 동일 종목 연속 실패 시 더 이상 시도하지 않음
-                fail_key = stock_code
-                fail_count = self._order_fail_count.get(fail_key, 0)
-                if fail_count >= self._MAX_ORDER_RETRIES:
+                # 재시도 제한: 일반 실패는 15회 / INSUFFICIENT_FUND 는 30회 (타이밍 문제)
+                order_fail = self._order_fail_count.get(stock_code, 0)
+                insf_fail = self._insufficient_fund_count.get(stock_code, 0)
+                if order_fail >= self._MAX_ORDER_RETRIES:
                     logger.warning(
                         "[워치리스트] %s 주문 %d회 연속 실패 → 오늘 재시도 중단",
-                        stock_name, fail_count,
+                        stock_name, order_fail,
+                    )
+                    self._db.update_watchlist_status(today, stock_code, "FAILED")
+                    continue
+                if insf_fail >= self._MAX_INSUFFICIENT_FUND_RETRIES:
+                    logger.warning(
+                        "[워치리스트] %s INSUFFICIENT_FUND %d회 누적 (>%d분) → 오늘 재시도 중단",
+                        stock_name, insf_fail, self._MAX_INSUFFICIENT_FUND_RETRIES,
                     )
                     self._db.update_watchlist_status(today, stock_code, "FAILED")
                     continue
 
-                qty = self._calc_quantity(item)
+                qty = self._calc_quantity(item, portfolio=portfolio_cache)
                 if qty <= 0:
                     continue
 
@@ -615,25 +640,32 @@ class TradingAgent(BaseAgent):
                 execution = self._execute_single_trade(trade, phase="장중진입")
                 executions.append(execution)
 
-                # 미체결 / 실패 상태들은 워치리스트 PENDING 유지 + fail_count 증가.
-                # INSUFFICIENT_FUND 는 가용자금 부족 (예: SWAP 의 SELL 미체결 시점에
-                # BUY 시도). FILLED 로 마킹하면 SELL 체결 후에도 BUY 재시도 안 됨 +
-                # 포트폴리오에 가짜 매수 기록 → 다음 사이클 재시도용으로 분기.
-                _FAIL_STATES = ("FAILED", "GAP_REJECTED", "INSUFFICIENT_FUND")
-                if execution.get("status") not in _FAIL_STATES:
-                    self._order_fail_count.pop(fail_key, None)
+                # 상태별 분기:
+                # - 성공: 포트폴리오 갱신 + FILLED + 카운터 리셋
+                # - INSUFFICIENT_FUND: 타이밍 문제 → _insufficient_fund_count 증가 (30회 한도)
+                # - FAILED / GAP_REJECTED: 일반 실패 → _order_fail_count 증가 (15회 한도)
+                status_v = execution.get("status")
+                if status_v not in ("FAILED", "GAP_REJECTED", "INSUFFICIENT_FUND"):
+                    self._order_fail_count.pop(stock_code, None)
+                    self._insufficient_fund_count.pop(stock_code, None)
                     with self._db.transaction():
                         if item["action"] == "BUY":
                             self._update_portfolio_after_buy(trade, filled_price=execution.get("price", 0))
                         elif item["action"] == "SELL":
                             self._update_portfolio_after_sell({"stock_code": stock_code, "quantity": qty})
                         self._db.update_watchlist_status(today, stock_code, "FILLED")
+                elif status_v == "INSUFFICIENT_FUND":
+                    new_insf = insf_fail + 1
+                    self._insufficient_fund_count[stock_code] = new_insf
+                    logger.warning(
+                        "[워치리스트] %s 자금 부족 (%d/%d) — PENDING 유지, SELL 체결 대기",
+                        stock_name, new_insf, self._MAX_INSUFFICIENT_FUND_RETRIES,
+                    )
                 else:
-                    self._order_fail_count[fail_key] = fail_count + 1
+                    self._order_fail_count[stock_code] = order_fail + 1
                     logger.warning(
                         "[워치리스트] %s 주문 실패 (%d/%d) status=%s",
-                        stock_name, fail_count + 1, self._MAX_ORDER_RETRIES,
-                        execution.get("status"),
+                        stock_name, order_fail + 1, self._MAX_ORDER_RETRIES, status_v,
                     )
 
             elif signal == "CANCEL":
@@ -716,7 +748,7 @@ class TradingAgent(BaseAgent):
 
     _DEFAULT_POSITION_PCT = 0.10
 
-    def _calc_quantity(self, item: dict) -> int:
+    def _calc_quantity(self, item: dict, portfolio: list[dict] | None = None) -> int:
         """BUY: position_pct 기반 수량 계산 / SELL: type 별 분기.
 
         position_pct 의미: "총 목표 비중" (REDUCE 의 sell_target_pct 와 동일한 "최종 상태").
@@ -725,6 +757,10 @@ class TradingAgent(BaseAgent):
         - 이미 목표 이상 보유: 0 반환
 
         current_pct 계산은 current_price 우선, 없으면 avg_price (sell_calculator 와 동형).
+
+        Args:
+            portfolio: 호출 측에서 사전 조회한 포트폴리오 리스트. None 이면 DB 조회.
+                루프 내 반복 호출 시 사이클당 1회만 조회하도록 캐싱 지원.
         """
         action = item.get("action", "")
         if action == "SELL":
@@ -739,18 +775,22 @@ class TradingAgent(BaseAgent):
             return 0
 
         summary = self._db.get_daily_summary()
-        total_asset = summary.get("total_asset", 30_000_000) if summary else 30_000_000
+        # total_asset=0 fallback: .get(k, default) 는 키 존재 + 값 0 일 때 0 을 반환하므로
+        # 명시적 분기 필요 (_calc_sell_quantity 와 동일한 방어 패턴)
+        raw_total = summary.get("total_asset", 0) if summary else 0
+        total_asset = raw_total if raw_total > 0 else 30_000_000
 
         # 현재 보유 금액 계산 (피라미딩 차감용). 신규 진입은 0.
         # 부동소수점 누적 오차 회피: target_amount - current_value 로 직접 계산
         # (target_pct - current_pct 후 곱셈하면 0.05 가 0.0499999... 로 굳어짐)
-        try:
-            portfolio = self._db.get_portfolio()
-        except Exception as e:
-            logger.warning(
-                "[수량계산] %s 보유 조회 실패 (%s) — 신규 진입으로 간주", stock_name, e,
-            )
-            portfolio = []
+        if portfolio is None:
+            try:
+                portfolio = self._db.get_portfolio()
+            except Exception as e:
+                logger.warning(
+                    "[수량계산] %s 보유 조회 실패 (%s) — 신규 진입으로 간주", stock_name, e,
+                )
+                portfolio = []
         existing = next(
             (h for h in portfolio if h.get("stock_code") == stock_code), None,
         )
@@ -788,8 +828,10 @@ class TradingAgent(BaseAgent):
             )
 
         # 부분체결 수량 차감 (동시호가에서 이미 체결된 분)
+        # 피라미딩 (current_value > 0) 시에는 portfolio 가 이미 부분 체결분을 반영하므로
+        # first_fill_qty 추가 차감 X — 이중 차감 방지.
         already_filled = item.get("first_fill_qty") or 0
-        if already_filled > 0:
+        if already_filled > 0 and current_value == 0:
             remaining = target_qty - already_filled
             if remaining <= 0:
                 logger.info("[수량계산] %s 이미 %d주 체결 — 추가 매수 불필요", stock_name, already_filled)
