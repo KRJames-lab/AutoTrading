@@ -615,7 +615,12 @@ class TradingAgent(BaseAgent):
                 execution = self._execute_single_trade(trade, phase="장중진입")
                 executions.append(execution)
 
-                if execution.get("status") not in ("FAILED", "GAP_REJECTED"):
+                # 미체결 / 실패 상태들은 워치리스트 PENDING 유지 + fail_count 증가.
+                # INSUFFICIENT_FUND 는 가용자금 부족 (예: SWAP 의 SELL 미체결 시점에
+                # BUY 시도). FILLED 로 마킹하면 SELL 체결 후에도 BUY 재시도 안 됨 +
+                # 포트폴리오에 가짜 매수 기록 → 다음 사이클 재시도용으로 분기.
+                _FAIL_STATES = ("FAILED", "GAP_REJECTED", "INSUFFICIENT_FUND")
+                if execution.get("status") not in _FAIL_STATES:
                     self._order_fail_count.pop(fail_key, None)
                     with self._db.transaction():
                         if item["action"] == "BUY":
@@ -626,8 +631,9 @@ class TradingAgent(BaseAgent):
                 else:
                     self._order_fail_count[fail_key] = fail_count + 1
                     logger.warning(
-                        "[워치리스트] %s 주문 실패 (%d/%d)",
+                        "[워치리스트] %s 주문 실패 (%d/%d) status=%s",
                         stock_name, fail_count + 1, self._MAX_ORDER_RETRIES,
+                        execution.get("status"),
                     )
 
             elif signal == "CANCEL":

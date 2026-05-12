@@ -728,5 +728,84 @@ class TestDatabaseSaveWatchlistTypeColumn(unittest.TestCase):
         self.assertEqual(rows[2], ("207940", "EXIT", None))
 
 
+class TestDatabaseWatchlistSellPriorityOrder(unittest.TestCase):
+    """워치리스트 조회 시 SELL 이 BUY 보다 먼저 반환되어야 함.
+
+    Why: 4종목 + 현금 0% 상태에서 SWAP/REDUCE+ADD 결정 시 BUY 가 SELL 보다 먼저
+         처리되면 가용자금 부족(INSUFFICIENT_FUND) → 매수 실패. SELL 을 먼저
+         체결시켜 자금을 마련한 후 BUY 가 실행되어야 한다. 워치리스트 조회 시점에
+         SELL 을 앞으로 끌어와 동시호가 / 장중 진입 양쪽 모두 안전하게 처리.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.db = Database(self.tmp.name)
+        self.today = datetime.now().strftime("%Y-%m-%d")
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+
+    def _item(self, code, name, action, pre_market=False):
+        base = {
+            "date": self.today,
+            "stock_code": code,
+            "stock_name": name,
+            "action": action,
+            "entry_price": 10000.0,
+            "chase_limit": 10500.0,
+            "cancel_below": 9500.0,
+            "take_profit_price": 11000.0,
+            "stop_loss_price": 8500.0,
+            "position_pct": 0.15 if action == "BUY" else 0,
+            "pre_market": pre_market,
+            "reason": "테스트",
+        }
+        if action == "SELL":
+            base["type"] = "EXIT"
+        else:
+            base["type"] = "ADD"
+        return base
+
+    def test_get_active_watchlist_returns_sell_first(self):
+        """get_active_watchlist: SELL 이 BUY 보다 먼저 나와야 함 (삽입 순서 무시)."""
+        # BUY 를 먼저 삽입 (id=1), SELL 을 나중에 삽입 (id=2)
+        self.db.save_watchlist([
+            self._item("111111", "BuyStock", "BUY"),
+            self._item("222222", "SellStock", "SELL"),
+        ])
+        rows = self.db.get_active_watchlist(self.today)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            rows[0]["action"], "SELL",
+            f"첫 번째는 SELL 이어야 함 (got action={rows[0]['action']})",
+        )
+        self.assertEqual(rows[1]["action"], "BUY")
+
+    def test_get_premarket_watchlist_returns_sell_first(self):
+        """get_premarket_watchlist: SELL 이 BUY 보다 먼저 나와야 함."""
+        self.db.save_watchlist([
+            self._item("111111", "BuyStock", "BUY", pre_market=True),
+            self._item("222222", "SellStock", "SELL", pre_market=True),
+        ])
+        rows = self.db.get_premarket_watchlist(self.today)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["action"], "SELL")
+        self.assertEqual(rows[1]["action"], "BUY")
+
+    def test_get_active_watchlist_multiple_sells_keep_id_order(self):
+        """SELL 끼리는 id 순서 유지 (안정 정렬)."""
+        self.db.save_watchlist([
+            self._item("111111", "BuyA", "BUY"),
+            self._item("222222", "SellA", "SELL"),
+            self._item("333333", "SellB", "SELL"),
+            self._item("444444", "BuyB", "BUY"),
+        ])
+        rows = self.db.get_active_watchlist(self.today)
+        self.assertEqual([r["stock_code"] for r in rows],
+                         ["222222", "333333", "111111", "444444"],
+                         "SELL 우선 + 그룹 내부는 id 순")
+
+
 if __name__ == "__main__":
     unittest.main()

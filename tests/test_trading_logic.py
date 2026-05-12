@@ -333,3 +333,116 @@ class TestDuplicateOrderPrevention:
         TradingAgent.reset_fail_counts(agent)
 
         assert len(agent._order_fail_count) == 0
+
+
+class TestCheckWatchlistEntryInsufficientFund:
+    """check_watchlist_entry() — INSUFFICIENT_FUND 처리.
+
+    Why: 4종목 + 현금 0% 상태에서 BUY 가 SELL 보다 먼저 시도되면 KIS 가용자금
+         부족으로 INSUFFICIENT_FUND 반환. 기존 분기 ("FAILED", "GAP_REJECTED") 만
+         체크해서 INSUFFICIENT_FUND 가 "성공" 분기로 빠지면:
+           - _update_portfolio_after_buy 호출 → 포트폴리오에 가짜 매수 기록
+           - 워치리스트 FILLED 마킹 → SELL 체결 후에도 BUY 재시도 안 됨
+         피라미딩 추가로 한 종목 비중이 25~30%로 커지면 자금 부족 케이스가 빈번해져
+         이 잠재 버그가 활성화될 위험이 큼.
+    """
+
+    def _setup(self, exec_status: str):
+        """BUY 워치리스트 1건 PENDING + _execute_single_trade 응답 모킹된 agent."""
+        agent = _make_trading_agent(
+            portfolio=[],
+            daily_summary={"total_asset": 30_000_000},
+        )
+
+        agent._db.get_active_watchlist.return_value = [{
+            "stock_code": "005930",
+            "stock_name": "삼성전자",
+            "action": "BUY",
+            "type": "ADD",
+            "entry_price": 70_000,
+            "chase_limit": 73_500,
+            "cancel_below": 66_500,
+            "position_pct": 0.20,
+            "status": "PENDING",
+            "first_fill_qty": 0,
+        }]
+
+        agent.check_premarket_fills = MagicMock(return_value=[])
+        agent.get_current_price = MagicMock(return_value=70_000)
+        agent._execute_single_trade = MagicMock(return_value={
+            "stock_code": "005930",
+            "stock_name": "삼성전자",
+            "action": "BUY",
+            "price": 70_000,
+            "quantity": 85,
+            "status": exec_status,
+            "message": "",
+        })
+
+        agent._update_portfolio_after_buy = MagicMock()
+        agent._update_portfolio_after_sell = MagicMock()
+        agent._db.update_watchlist_status = MagicMock()
+        agent._db.save_agent_report = MagicMock()
+        # _db.transaction 컨텍스트 매니저 모킹
+        tx = MagicMock()
+        tx.__enter__ = MagicMock(return_value=None)
+        tx.__exit__ = MagicMock(return_value=False)
+        agent._db.transaction = MagicMock(return_value=tx)
+
+        return agent
+
+    def test_insufficient_fund_does_not_update_portfolio(self):
+        """INSUFFICIENT_FUND → 포트폴리오 안 갱신 (가짜 매수 기록 차단)."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup("INSUFFICIENT_FUND")
+        TradingAgent.check_watchlist_entry(agent)
+        assert not agent._update_portfolio_after_buy.called, (
+            "INSUFFICIENT_FUND 인데 _update_portfolio_after_buy 가 호출됨 — "
+            "가짜 포트폴리오 기록 생성 버그"
+        )
+
+    def test_insufficient_fund_does_not_mark_filled(self):
+        """INSUFFICIENT_FUND → 워치리스트 FILLED 로 마킹 안 됨 (PENDING 유지로 재시도 가능)."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup("INSUFFICIENT_FUND")
+        TradingAgent.check_watchlist_entry(agent)
+        for call in agent._db.update_watchlist_status.call_args_list:
+            args = call.args
+            assert "FILLED" not in args, (
+                f"INSUFFICIENT_FUND 인데 FILLED 로 마킹됨 → SELL 체결 후에도 "
+                f"BUY 재시도 안 되는 버그: {args}"
+            )
+
+    def test_insufficient_fund_increments_fail_count(self):
+        """INSUFFICIENT_FUND → fail_count 증가 (FAILED/GAP_REJECTED 와 동일 처리)."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup("INSUFFICIENT_FUND")
+        TradingAgent.check_watchlist_entry(agent)
+        assert agent._order_fail_count.get("005930", 0) > 0, (
+            "INSUFFICIENT_FUND → fail_count 증가해야 함"
+        )
+
+    def test_executed_status_still_marks_filled(self):
+        """EXECUTED → 기존 정상 처리 보존 (회귀 방지)."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup("EXECUTED")
+        TradingAgent.check_watchlist_entry(agent)
+        assert agent._update_portfolio_after_buy.called, (
+            "EXECUTED 인데 포트폴리오 갱신 안 됨 (회귀)"
+        )
+        filled_called = any(
+            "FILLED" in call.args
+            for call in agent._db.update_watchlist_status.call_args_list
+        )
+        assert filled_called, "EXECUTED 인데 FILLED 마킹 안 됨 (회귀)"
+
+    def test_failed_status_does_not_mark_filled(self):
+        """FAILED → 워치리스트 FILLED 로 마킹 안 됨 (기존 동작 보존)."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup("FAILED")
+        TradingAgent.check_watchlist_entry(agent)
+        for call in agent._db.update_watchlist_status.call_args_list:
+            args = call.args
+            assert "FILLED" not in args, (
+                f"FAILED 인데 FILLED 로 마킹됨 (회귀): {args}"
+            )

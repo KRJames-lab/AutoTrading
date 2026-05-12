@@ -806,23 +806,31 @@ class Database:
                 )
 
     def get_active_watchlist(self, date: str) -> list[dict]:
-        """PENDING 상태의 워치리스트 조회"""
+        """PENDING 상태의 워치리스트 조회.
+
+        정렬: SELL 우선 → BUY (그룹 내부는 id 순).
+        Why: SWAP/REDUCE+ADD 결정 시 SELL 이 먼저 체결되어야 자금 마련 후 BUY 가
+             가용자금 부족(INSUFFICIENT_FUND) 없이 실행됨.
+        """
         with self._connect() as conn:
             rows = conn.execute(
                 """SELECT * FROM watchlist
                    WHERE date = ? AND status = 'PENDING'
-                   ORDER BY id""",
+                   ORDER BY CASE action WHEN 'SELL' THEN 0 ELSE 1 END, id""",
                 (date,),
             ).fetchall()
             return [dict(row) for row in rows]
 
     def get_premarket_watchlist(self, date: str) -> list[dict]:
-        """동시호가 대상 (pre_market=1 AND PENDING) 조회"""
+        """동시호가 대상 (pre_market=1 AND PENDING) 조회.
+
+        정렬: SELL 우선 → BUY (그룹 내부는 id 순). get_active_watchlist 와 동일.
+        """
         with self._connect() as conn:
             rows = conn.execute(
                 """SELECT * FROM watchlist
                    WHERE date = ? AND pre_market = 1 AND status = 'PENDING'
-                   ORDER BY id""",
+                   ORDER BY CASE action WHEN 'SELL' THEN 0 ELSE 1 END, id""",
                 (date,),
             ).fetchall()
             return [dict(row) for row in rows]
