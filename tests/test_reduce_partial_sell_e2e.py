@@ -11,6 +11,7 @@
 import os
 import tempfile
 import unittest
+from datetime import datetime
 from unittest.mock import MagicMock
 
 from agents.analysts.risk import RiskAgent
@@ -19,6 +20,7 @@ from agents.executors.trading import TradingAgent
 from agents.base import AgentResult
 from config.settings import RiskConfig
 from core.database import Database
+from core.risk_guard import GuardResult
 
 
 class TestReducePartialSellE2E(unittest.TestCase):
@@ -234,6 +236,141 @@ class TestReducePartialSellE2E(unittest.TestCase):
         )
         self.assertFalse(strategy_result.success, "매니저 종목 누락 → 매매 취소")
         self.assertIn("068270", strategy_result.summary)
+
+
+class TestSaveWatchlistTypePreservation(unittest.TestCase):
+    """TradingAgent.save_watchlist 경유 시 type/sell_target_pct DB 보존 검증.
+
+    기존 TestReducePartialSellE2E 가 db.save_watchlist 를 직접 호출하던 갭을
+    커버한다. trading.py 의 dict 컴프리헨션(154-170)이 필수 키를 누락하면
+    이 테스트들이 즉시 실패한다.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.db = Database(self.tmp.name)
+        self.today = datetime.now().strftime("%Y-%m-%d")
+
+        self.db.save_daily_summary({
+            "date": self.today,
+            "total_asset": 30_000_000,
+            "cash": 5_000_000,
+            "stock_value": 25_000_000,
+        })
+        self.db.upsert_portfolio({
+            "stock_code": "267260",
+            "stock_name": "HD현대일렉트릭",
+            "avg_price": 1_300_000,
+            "quantity": 2,
+            "current_price": 1_362_000,
+        })
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+
+    def _make_trading_agent(self):
+        obj = object.__new__(TradingAgent)
+        obj._order_fail_count = {}
+        obj._MAX_ORDER_RETRIES = 15
+        obj._DEFAULT_POSITION_PCT = 0.10
+        obj._db = self.db
+        obj._kis = MagicMock()
+        obj._risk_guard = MagicMock()
+        return obj
+
+    def _exit_watchlist_item(self):
+        return {
+            "stock_code": "267260",
+            "stock_name": "HD현대일렉트릭",
+            "action": "SELL",
+            "type": "EXIT",
+            "sell_target_pct": None,
+            "entry_price": 1_362_000,
+            "chase_limit": 1_362_000,
+            "cancel_below": 0,
+            "take_profit_price": None,
+            "stop_loss_price": None,
+            "position_pct": 0,
+            "pre_market": True,
+            "reason": "EXIT 결정",
+        }
+
+    def test_exit_type_preserved_through_trading_save_watchlist(self):
+        """TradingAgent.save_watchlist 가 EXIT type 을 DB 까지 전달 → _calc_quantity 가 전량 매도 반환"""
+        wl = [self._exit_watchlist_item()]
+        pipeline_result = AgentResult(
+            agent_name="코드 로직",
+            success=True,
+            data={
+                "decision": "EXECUTE",
+                "final_watchlist": wl,
+                "reasoning": "test",
+            },
+            summary="test",
+        )
+        trading_agent = self._make_trading_agent()
+        trading_agent._risk_guard.validate_watchlist.return_value = GuardResult(
+            passed=True,
+            blocked_trades=[],
+            approved_trades=wl,
+            warnings=[],
+            circuit_breaker_active=False,
+        )
+
+        result = trading_agent.save_watchlist(pipeline_result)
+        self.assertTrue(result.success)
+
+        saved = self.db.get_active_watchlist(self.today)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["type"], "EXIT",
+                         "trading.py:save_watchlist 가 type 키를 누락하면 None 으로 저장됨")
+        self.assertIsNone(saved[0]["sell_target_pct"])
+
+        qty = TradingAgent._calc_quantity(trading_agent, saved[0])
+        self.assertEqual(qty, 2, "EXIT 은 보유 전량(2주) 매도")
+
+    def test_reduce_type_preserved_through_trading_save_watchlist(self):
+        """REDUCE 항목도 sell_target_pct 가 DB 까지 전달되는지"""
+        wl_item = self._exit_watchlist_item()
+        wl_item["type"] = "REDUCE"
+        wl_item["sell_target_pct"] = 0.05
+        wl = [wl_item]
+
+        pipeline_result = AgentResult(
+            agent_name="코드 로직",
+            success=True,
+            data={
+                "decision": "EXECUTE",
+                "final_watchlist": wl,
+                "reasoning": "test",
+            },
+            summary="test",
+        )
+        trading_agent = self._make_trading_agent()
+        trading_agent._risk_guard.validate_watchlist.return_value = GuardResult(
+            passed=True,
+            blocked_trades=[],
+            approved_trades=wl,
+            warnings=[],
+            circuit_breaker_active=False,
+        )
+
+        result = trading_agent.save_watchlist(pipeline_result)
+        self.assertTrue(result.success)
+
+        saved = self.db.get_active_watchlist(self.today)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["type"], "REDUCE")
+        self.assertAlmostEqual(saved[0]["sell_target_pct"], 0.05)
+
+    def test_sell_with_null_type_is_blocked(self):
+        """역 검증: type=None 인 SELL 은 _calc_sell_quantity 가드로 0 주 반환"""
+        item = self._exit_watchlist_item()
+        item["type"] = None
+        trading_agent = self._make_trading_agent()
+        qty = TradingAgent._calc_quantity(trading_agent, item)
+        self.assertEqual(qty, 0, "type=None 인 SELL 은 매도 차단되어야 함")
 
 
 if __name__ == "__main__":

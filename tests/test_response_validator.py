@@ -225,6 +225,8 @@ class TestResponseValidatorWatchlistResponse(unittest.TestCase):
         self.validator = ResponseValidator()
 
     def _make_valid_item(self, code="005930", action="BUY", entry=70000, pct=0.15):
+        # action 에 맞는 valid type 자동 채움 (validator 가 type 필수로 격상됨)
+        type_value = "ADD" if action == "BUY" else "EXIT"
         return {
             "stock_code": code,
             "stock_name": "삼성전자",
@@ -237,6 +239,7 @@ class TestResponseValidatorWatchlistResponse(unittest.TestCase):
             "position_pct": pct,
             "pre_market": False,
             "reason": "기술적 돌파",
+            "type": type_value,
         }
 
     def _make_valid_watchlist(self, items=None):
@@ -458,6 +461,30 @@ class TestResponseValidatorWatchlistTypeColumn(unittest.TestCase):
                     result.valid,
                     f"type={type_v} sell_target_pct 무시. errors={result.errors}",
                 )
+
+    def test_type_missing_is_error(self):
+        """type 키 자체가 누락된 항목은 errors (legacy 호환 종료, 매도 차단 사고 재발 방지)"""
+        # _make_item 의 type_value=None 은 type 키를 아예 추가하지 않음
+        item = self._make_item(action="SELL", pct=0.0)
+        result = self.validator.validate_watchlist_response({"watchlist": [item]})
+        self.assertFalse(result.valid, "type 누락 SELL 은 errors 여야 함")
+        self.assertTrue(
+            any("type 미설정" in e for e in result.errors),
+            f"errors 에 'type 미설정' 메시지 포함 기대. errors={result.errors}",
+        )
+        # cleaned_items 에서도 제외
+        self.assertEqual(
+            len(result.cleaned_data["watchlist"]), 0,
+            "type 누락 항목은 cleaned_items 에서 제외되어야 함",
+        )
+
+    def test_type_none_value_is_error(self):
+        """type 키는 있으나 값이 None 인 항목도 errors"""
+        item = self._make_item(action="SELL", pct=0.0)
+        item["type"] = None  # 명시적 None
+        result = self.validator.validate_watchlist_response({"watchlist": [item]})
+        self.assertFalse(result.valid)
+        self.assertTrue(any("type 미설정" in e for e in result.errors))
 
     def test_action_consistency_with_type(self):
         """REDUCE/EXIT 는 SELL, ADD 는 BUY 여야 함"""

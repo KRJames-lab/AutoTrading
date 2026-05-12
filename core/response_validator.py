@@ -243,8 +243,10 @@ class ResponseValidator:
             type_value = item.get("type") if "type" in item else None
             sell_target = item.get("sell_target_pct")
             if "type" not in item or type_value is None:
-                # legacy/마이그레이션 직전 watchlist 호환을 위해 warning 만
-                warnings.append(f"{prefix}: type 미설정 (legacy 의심)")
+                item_errors.append(
+                    f"{prefix}: type 미설정 — SELL/BUY 워치리스트는 type 필수 "
+                    "(legacy 호환 종료, 누락 시 매도 차단 사고 재발)"
+                )
             elif type_value not in self.VALID_WATCHLIST_TYPES:
                 item_errors.append(
                     f"{prefix}: type '{type_value}' 비허용 (ADD/REDUCE/EXIT)"

@@ -164,6 +164,8 @@ class TradingAgent(BaseAgent):
                 "position_pct": item["position_pct"],
                 "pre_market": item.get("pre_market", False),
                 "reason": item.get("reason", ""),
+                "type": item.get("type"),
+                "sell_target_pct": item.get("sell_target_pct"),
             })
 
         if reanalysis:
@@ -761,7 +763,7 @@ class TradingAgent(BaseAgent):
         holding_qty = holding["quantity"]
         sell_type = item.get("type")
 
-        if not sell_type:
+        if sell_type is None:
             logger.warning(
                 "[수량계산] %s SELL 인데 type 누락 (legacy 의심) — 매도 차단",
                 stock_name,
