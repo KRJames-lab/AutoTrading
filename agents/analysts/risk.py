@@ -70,22 +70,41 @@ def _normalize_swap_decisions(decisions: list[dict]) -> list[dict]:
 
 
 def _resolve_same_code_conflicts(decisions: list[dict]) -> list[dict]:
-    """같은 stock_code 에 매도 결정(EXIT/REDUCE)과 ADD 가 동시 존재 시 ADD 제거.
+    """같은 stock_code 의 매도/매수 결정 모순을 정리.
 
     매니저가 SWAP 양측 모순 출력 또는 REDUCE + 피라미딩 ADD 모순 결정을
     내린 경우 방어. 매도 신호를 우선하고 ADD 는 다음 사이클에 재결정 양도.
 
-    - EXIT + ADD: ADD 제거 (전량 청산 + 즉시 재매수는 모순)
-    - REDUCE + ADD: ADD 제거 (비중 축소 + 비중 확대 의도가 정반대)
-
-    의도된 보수적 정책: 매도 의도는 살리고, 같은 종목에 대한 즉시 추가매수는 차단.
+    1) EXIT + ADD / REDUCE + ADD → ADD 제거 (매도 신호 우선)
+    2) EXIT + REDUCE → REDUCE 제거 (전량 청산이 더 강한 신호)
+       이유: watchlist 테이블에 UNIQUE(date, stock_code) 제약이 있어
+       같은 종목에 두 행(EXIT, REDUCE) 삽입 시 IntegrityError 가 발생하면
+       save_watchlist 트랜잭션이 통째로 롤백되어 그 사이클 전체 매매가
+       침묵의 실패로 사라짐. 빈도는 낮으나 발생 시 영향이 큼.
     """
-    sell_codes = {
+    # EXIT + REDUCE 동일 코드 → REDUCE 제거 (EXIT 우선)
+    exit_codes = {
         d["stock_code"] for d in decisions
+        if d.get("type") == "EXIT" and d.get("stock_code")
+    }
+    deduped: list[dict] = []
+    for d in decisions:
+        if d.get("type") == "REDUCE" and d.get("stock_code") in exit_codes:
+            logger.warning(
+                "[리스크] 같은 stock_code=%s 에 EXIT+REDUCE 동시 존재 — "
+                "REDUCE 제거 (전량 청산 우선, watchlist UNIQUE 위반 방지)",
+                d.get("stock_code"),
+            )
+            continue
+        deduped.append(d)
+
+    # 매도(EXIT/REDUCE) + ADD 동일 코드 → ADD 제거
+    sell_codes = {
+        d["stock_code"] for d in deduped
         if d.get("type") in ("EXIT", "REDUCE") and d.get("stock_code")
     }
     resolved: list[dict] = []
-    for d in decisions:
+    for d in deduped:
         if d.get("type") == "ADD" and d.get("stock_code") in sell_codes:
             logger.warning(
                 "[리스크] 같은 stock_code=%s 에 매도(EXIT/REDUCE)+ADD 동시 존재 — "

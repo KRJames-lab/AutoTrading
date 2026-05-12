@@ -48,7 +48,14 @@ class TradingAgent(BaseAgent):
         self._MAX_INSUFFICIENT_FUND_RETRIES = 30
 
     def reset_fail_counts(self):
-        """재분석 후 실패 카운터 초기화 (새 목표가로 재시도 허용)"""
+        """재분석 후 실패 카운터 초기화 (새 목표가로 재시도 허용).
+
+        호출 상태(2026-05-12 기준):
+        - 현재 재분석 기능(EventPriceMonitor, save_watchlist(reanalysis=True)) 은
+          정의만 있고 활성화되지 않은 상태 → 이 메서드도 프로덕션에서 호출되지 않음.
+        - 재분석 기능을 활성화할 경우 pipeline.py 의 재분석 워치리스트 저장 직후
+          self._trading.reset_fail_counts() 호출을 반드시 연결할 것.
+        """
         total = len(self._order_fail_count) + len(self._insufficient_fund_count)
         if total:
             logger.info(
@@ -592,6 +599,16 @@ class TradingAgent(BaseAgent):
             logger.warning("[워치리스트] portfolio 사전 조회 실패 — 빈 리스트 fallback: %s", e)
             portfolio_cache = []
 
+        # 사이클당 daily_summary 1회 fetch (종목마다 반복 호출 방지).
+        # 실패 시 빈 dict 로 fallback — None 으로 두면 _calc_quantity 가 DB 를 다시
+        # 조회하므로 같은 사이클에서 같은 오류를 반복하게 됨. 빈 dict 면 .get("total_asset", 0)
+        # 가 0 을 반환해 B6 차단 분기로 자연스럽게 들어감.
+        try:
+            summary_cache = self._db.get_daily_summary() or {}
+        except Exception as e:
+            logger.warning("[워치리스트] daily_summary 사전 조회 실패 — 빈 dict fallback: %s", e)
+            summary_cache = {}
+
         for item in active_items:
             stock_code = item["stock_code"]
             stock_name = item["stock_name"]
@@ -625,8 +642,18 @@ class TradingAgent(BaseAgent):
                     self._db.update_watchlist_status(today, stock_code, "FAILED")
                     continue
 
-                qty = self._calc_quantity(item, portfolio=portfolio_cache)
+                qty = self._calc_quantity(
+                    item, portfolio=portfolio_cache, daily_summary=summary_cache,
+                )
                 if qty <= 0:
+                    # BUY qty=0: 이미 목표 비중 도달 또는 데이터 오류 → EXPIRED 마킹
+                    # (SELL 의 qty=0 은 _calc_sell_quantity 내부에서 이미 EXPIRED 처리)
+                    if item.get("action") == "BUY":
+                        self._db.update_watchlist_status(today, stock_code, "EXPIRED")
+                        logger.info(
+                            "[워치리스트] %s BUY 수량 0 (목표 도달 또는 무효 데이터) — EXPIRED",
+                            stock_name,
+                        )
                     continue
 
                 trade = {
@@ -748,7 +775,12 @@ class TradingAgent(BaseAgent):
 
     _DEFAULT_POSITION_PCT = 0.10
 
-    def _calc_quantity(self, item: dict, portfolio: list[dict] | None = None) -> int:
+    def _calc_quantity(
+        self,
+        item: dict,
+        portfolio: list[dict] | None = None,
+        daily_summary: dict | None = None,
+    ) -> int:
         """BUY: position_pct 기반 수량 계산 / SELL: type 별 분기.
 
         position_pct 의미: "총 목표 비중" (REDUCE 의 sell_target_pct 와 동일한 "최종 상태").
@@ -761,10 +793,12 @@ class TradingAgent(BaseAgent):
         Args:
             portfolio: 호출 측에서 사전 조회한 포트폴리오 리스트. None 이면 DB 조회.
                 루프 내 반복 호출 시 사이클당 1회만 조회하도록 캐싱 지원.
+            daily_summary: 호출 측에서 사전 조회한 일일 요약 dict. None 이면 DB 조회.
+                루프 내 반복 호출 시 사이클당 1회만 조회하도록 캐싱 지원.
         """
         action = item.get("action", "")
         if action == "SELL":
-            return self._calc_sell_quantity(item)
+            return self._calc_sell_quantity(item, daily_summary=daily_summary)
 
         stock_code = item.get("stock_code", "")
         target_pct = item.get("position_pct", self._DEFAULT_POSITION_PCT)
@@ -774,11 +808,17 @@ class TradingAgent(BaseAgent):
         if entry_price <= 0:
             return 0
 
-        summary = self._db.get_daily_summary()
-        # total_asset=0 fallback: .get(k, default) 는 키 존재 + 값 0 일 때 0 을 반환하므로
-        # 명시적 분기 필요 (_calc_sell_quantity 와 동일한 방어 패턴)
+        summary = daily_summary if daily_summary is not None else self._db.get_daily_summary()
+        # total_asset <= 0 → BUY 차단: 자산 정보 없이 비중 계산은 부정확하므로 안전하게 skip.
+        # 다음 사이클(1분 후)에 daily_summary 가 들어와 있으면 자연 재시도됨.
         raw_total = summary.get("total_asset", 0) if summary else 0
-        total_asset = raw_total if raw_total > 0 else 30_000_000
+        if raw_total <= 0:
+            logger.warning(
+                "[수량계산] %s total_asset 무효(%s) — BUY 차단, 다음 사이클 재시도",
+                stock_name, raw_total,
+            )
+            return 0
+        total_asset = raw_total
 
         # 현재 보유 금액 계산 (피라미딩 차감용). 신규 진입은 0.
         # 부동소수점 누적 오차 회피: target_amount - current_value 로 직접 계산
@@ -840,7 +880,7 @@ class TradingAgent(BaseAgent):
 
         return target_qty
 
-    def _calc_sell_quantity(self, item: dict) -> int:
+    def _calc_sell_quantity(self, item: dict, daily_summary: dict | None = None) -> int:
         """SELL 분기 — type 별 부분/전량 매도 수량 결정.
 
         - type=EXIT: 보유 전량
@@ -849,6 +889,9 @@ class TradingAgent(BaseAgent):
           * 1주 미만 → EXPIRED + SKIPPED + 0
           * 부동소수점 cap 으로 보유 수량 초과 방지
         - type=NULL/기타: 매도 차단 + WARNING (legacy 잔류 보호)
+
+        Args:
+            daily_summary: 호출 측에서 사전 조회한 일일 요약 dict. None 이면 DB 조회.
         """
         from core.sell_calculator import compute_sell_amount
 
@@ -893,7 +936,7 @@ class TradingAgent(BaseAgent):
                 )
                 return 0
 
-            summary = self._db.get_daily_summary()
+            summary = daily_summary if daily_summary is not None else self._db.get_daily_summary()
             total_asset = (summary or {}).get("total_asset", 30_000_000)
             if total_asset <= 0:
                 return 0

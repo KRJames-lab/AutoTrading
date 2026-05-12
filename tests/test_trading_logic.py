@@ -328,14 +328,18 @@ class TestDuplicateOrderPrevention:
         assert count < agent._MAX_ORDER_RETRIES
 
     def test_reset_fail_counts_clears_all(self):
-        """reset_fail_counts()는 모든 카운터를 초기화한다."""
+        """reset_fail_counts()는 양쪽 카운터(_order_fail_count + _insufficient_fund_count)를 모두 초기화한다."""
         from agents.executors.trading import TradingAgent
         agent = _make_trading_agent()
         agent._order_fail_count = {"005930": 2, "000660": 3}
+        agent._insufficient_fund_count = {"005930": 5, "000660": 10}
 
         TradingAgent.reset_fail_counts(agent)
 
         assert len(agent._order_fail_count) == 0
+        assert len(agent._insufficient_fund_count) == 0, (
+            "_insufficient_fund_count 도 초기화되어야 함 (신규 카운터 회귀 방지)"
+        )
 
 
 class TestCheckWatchlistEntryInsufficientFund:
@@ -658,19 +662,20 @@ class TestCalcQuantityReviewFollowup:
 
     # ==================== #2 total_asset=0 fallback ====================
 
-    def test_total_asset_zero_falls_back_to_default(self):
-        """summary.total_asset=0 시 30M fallback 적용 (BUY 차단 안 됨).
+    def test_total_asset_zero_blocks_buy(self):
+        """summary.total_asset=0 시 BUY 차단 (B6 정책: 실투자 안전판).
 
         .get("k", default) 는 키 존재 + 값 0 인 경우 0 을 반환하므로 명시적 분기 필요.
+        과거: fallback 30M 으로 매수 진행 → 실투자 시 과매수 위험.
+        현재: return 0 으로 차단 → 다음 사이클(1분 후) daily_summary 갱신되면 자연 재시도.
         """
         item = {
             "action": "BUY", "stock_code": "001",
             "entry_price": 100, "position_pct": 0.20,
         }
-        # total_asset=0 인데도 30M 기본값으로 60000 주 매수
         qty = self._calc(item, portfolio=[], total_asset=0)
-        assert qty == 60000, (
-            f"total_asset=0 fallback 작동 — 정답 60000 (got {qty})"
+        assert qty == 0, (
+            f"total_asset=0 일 때 BUY 차단되어야 함 (got {qty})"
         )
 
     # ==================== #4 get_portfolio 실패 fallback ====================
@@ -738,6 +743,9 @@ class TestCheckWatchlistEntryInsufficientFundCounter:
         agent._insufficient_fund_count = (
             {"005930": insf_fail} if insf_fail else {}
         )
+        # 프로덕션 값과 일치 — _make_trading_agent 헬퍼 기본값 3 으로는
+        # "15회 한도" 경계값 검증이 무의미해지므로 여기서 명시적으로 15 로 재설정.
+        agent._MAX_ORDER_RETRIES = 15
         agent._MAX_INSUFFICIENT_FUND_RETRIES = 30
 
         agent._db.get_active_watchlist.return_value = [{
@@ -832,3 +840,122 @@ class TestManagerPromptPyramidingConvention:
         assert "PYRAMIDING:" in prompt, "PYRAMIDING reason 컨벤션 누락"
         assert "확신도" in prompt, "확신도 판단 기준 누락"
         assert "분산 정도 가이드" in prompt, "분산 정도 가이드 섹션 누락"
+        assert "신규 ADD" in prompt and "22%" in prompt, (
+            "신규 ADD 최대 22% 가이드 누락"
+        )
+        assert "피라미딩 ADD" in prompt and "30% 상한" in prompt, (
+            "피라미딩 ADD 30% 상한 가이드 누락"
+        )
+
+
+class TestCheckWatchlistEntryPortfolioCacheFallback:
+    """리뷰 후속 fix: check_watchlist_entry 의 외부 portfolio_cache fallback 통합 테스트.
+
+    원인: trading.py:589-593 의 try/except 가 _calc_quantity 내부 fallback 과 별도로
+          존재함에도 통합 수준에서 검증되지 않아 회귀 시 침묵의 오류 가능.
+
+    수정: portfolio 사전 조회 실패해도 BUY 가 신규 진입으로 정상 진행되는지 검증.
+    """
+
+    def _setup(self, portfolio_side_effect=None, summary_side_effect=None):
+        agent = _make_trading_agent(
+            portfolio=[],
+            daily_summary={"total_asset": 30_000_000},
+        )
+        if portfolio_side_effect is not None:
+            agent._db.get_portfolio = MagicMock(side_effect=portfolio_side_effect)
+        if summary_side_effect is not None:
+            agent._db.get_daily_summary = MagicMock(side_effect=summary_side_effect)
+
+        agent._db.get_active_watchlist.return_value = [{
+            "stock_code": "005930",
+            "stock_name": "삼성전자",
+            "action": "BUY",
+            "type": "ADD",
+            "entry_price": 70_000,
+            "chase_limit": 73_500,
+            "cancel_below": 66_500,
+            "position_pct": 0.20,
+            "status": "PENDING",
+            "first_fill_qty": 0,
+        }]
+        agent.check_premarket_fills = MagicMock(return_value=[])
+        agent.get_current_price = MagicMock(return_value=70_000)
+        agent._execute_single_trade = MagicMock(return_value={
+            "stock_code": "005930", "stock_name": "삼성전자",
+            "action": "BUY", "price": 70_000, "quantity": 85,
+            "status": "FILLED", "message": "",
+        })
+        agent._update_portfolio_after_buy = MagicMock()
+        agent._update_portfolio_after_sell = MagicMock()
+        agent._db.update_watchlist_status = MagicMock()
+        agent._db.save_agent_report = MagicMock()
+        tx = MagicMock()
+        tx.__enter__ = MagicMock(return_value=None)
+        tx.__exit__ = MagicMock(return_value=False)
+        agent._db.transaction = MagicMock(return_value=tx)
+        return agent
+
+    def test_portfolio_cache_fetch_failure_falls_back_and_continues(self):
+        """portfolio 사전 조회 실패 → 빈 리스트 fallback → BUY 가 신규 진입으로 정상 진행."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup(portfolio_side_effect=Exception("DB 일시 오류"))
+        TradingAgent.check_watchlist_entry(agent)
+        # 신규 진입 (보유 없음으로 fallback) → _execute_single_trade 호출됨
+        assert agent._execute_single_trade.called, (
+            "portfolio fetch 실패해도 빈 리스트 fallback 으로 BUY 진행되어야 함"
+        )
+
+    def test_daily_summary_fetch_failure_falls_back_to_none(self):
+        """daily_summary 사전 조회 실패 → None fallback → total_asset 무효로 BUY 차단."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup(summary_side_effect=Exception("DB 일시 오류"))
+        TradingAgent.check_watchlist_entry(agent)
+        # daily_summary=None → _calc_quantity 에서 total_asset 0 → return 0 → EXPIRED
+        assert not agent._execute_single_trade.called, (
+            "daily_summary 실패 시 total_asset 무효로 매수 차단되어야 함"
+        )
+
+    def test_buy_qty_zero_marks_expired(self):
+        """이미 목표 비중 도달 → _calc_quantity=0 → BUY 워치리스트 EXPIRED 마킹."""
+        from agents.executors.trading import TradingAgent
+        agent = _make_trading_agent(
+            portfolio=[{
+                "stock_code": "005930", "stock_name": "삼성전자",
+                "quantity": 100, "avg_price": 70_000, "current_price": 70_000,
+            }],
+            daily_summary={"total_asset": 30_000_000},
+        )
+        # 이미 100주 × 70_000 = 7M 보유 ≈ 23.3% > 목표 20%
+        agent._db.get_active_watchlist.return_value = [{
+            "stock_code": "005930",
+            "stock_name": "삼성전자",
+            "action": "BUY",
+            "type": "ADD",
+            "entry_price": 70_000,
+            "chase_limit": 73_500,
+            "cancel_below": 66_500,
+            "position_pct": 0.20,
+            "status": "PENDING",
+            "first_fill_qty": 0,
+        }]
+        agent.check_premarket_fills = MagicMock(return_value=[])
+        agent.get_current_price = MagicMock(return_value=70_000)
+        agent._execute_single_trade = MagicMock()
+        agent._db.update_watchlist_status = MagicMock()
+        agent._db.save_agent_report = MagicMock()
+
+        TradingAgent.check_watchlist_entry(agent)
+
+        # _execute_single_trade 호출 안 됨
+        assert not agent._execute_single_trade.called, (
+            "qty=0 인 BUY 는 주문 시도하지 않아야 함"
+        )
+        # EXPIRED 마킹됨
+        expired_marked = any(
+            "EXPIRED" in c.args
+            for c in agent._db.update_watchlist_status.call_args_list
+        )
+        assert expired_marked, (
+            "qty=0 BUY 는 EXPIRED 로 마킹되어 다음 사이클 무한 재시도 방지"
+        )

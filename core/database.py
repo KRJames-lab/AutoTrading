@@ -35,7 +35,8 @@ class Database:
         with self._lock:
             conn = sqlite3.connect(self._db_path, timeout=30)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
+            # journal_mode=WAL 은 DB 파일 헤더에 영속되므로 _init_tables 에서 1회만 설정.
+            # busy_timeout 은 connection-level 설정이라 매 커넥션마다 필요.
             conn.execute("PRAGMA busy_timeout=10000")
             self._tx_conn.conn = conn
             try:
@@ -59,7 +60,6 @@ class Database:
         with self._lock:
             conn = sqlite3.connect(self._db_path, timeout=30)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=10000")
             try:
                 yield conn
@@ -72,6 +72,9 @@ class Database:
 
     def _init_tables(self):
         with self._connect() as conn:
+            # journal_mode=WAL 은 DB 파일 헤더에 영속 — 첫 init 시 1회만 설정해도
+            # 이후 모든 커넥션이 WAL 모드로 열림. busy_timeout 은 _connect 에서 매번.
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS agent_reports (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,

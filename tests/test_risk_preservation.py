@@ -182,20 +182,23 @@ class TestResolveSameCodeConflicts(unittest.TestCase):
         resolved = _resolve_same_code_conflicts(decisions)
         self.assertEqual(len(resolved), 2)
 
-    def test_reduce_with_same_code_as_exit_not_affected(self):
-        """REDUCE 는 ADD 가 아니므로 같은 stock_code EXIT 와도 충돌 처리 안 됨
+    def test_same_code_exit_and_reduce_removes_reduce(self):
+        """같은 stock_code 의 EXIT+REDUCE → EXIT 만 살아남고 REDUCE 제거.
 
-        (그러나 매니저가 동일 종목에 REDUCE+EXIT 를 동시 출력하는 것 자체가 모순이라
-        실제 발생 가능성은 낮음. 이 케이스는 별도 정책 필요 시 추후 확장.)
+        이유: watchlist 테이블에 UNIQUE(date, stock_code) 제약이 있어
+        같은 종목에 두 행 INSERT 시 IntegrityError → save_watchlist 전체 롤백.
+        EXIT(전량 청산)이 REDUCE(부분 매도)보다 강한 신호이므로 EXIT 우선.
         """
         decisions = [
-            {"type": "EXIT", "stock_code": "068270"},
-            {"type": "REDUCE", "stock_code": "068270", "position_pct": 0.10},
+            {"type": "EXIT", "stock_code": "068270", "stock_name": "셀트리온"},
+            {"type": "REDUCE", "stock_code": "068270",
+             "stock_name": "셀트리온", "position_pct": 0.10},
         ]
         resolved = _resolve_same_code_conflicts(decisions)
         types = [d["type"] for d in resolved]
-        self.assertIn("EXIT", types)
-        self.assertIn("REDUCE", types)
+        self.assertEqual(types, ["EXIT"],
+                         f"EXIT 만 남아야 함, REDUCE 제거 (got {types})")
+        self.assertEqual(resolved[0]["stock_code"], "068270")
 
     def test_same_code_reduce_and_add_keeps_reduce_only(self):
         """같은 stock_code 의 REDUCE+ADD → REDUCE 만 살아남고 ADD 제거.
@@ -227,8 +230,12 @@ class TestResolveSameCodeConflicts(unittest.TestCase):
         codes = {d["stock_code"] for d in resolved}
         self.assertEqual(codes, {"068270", "042700"})
 
-    def test_exit_and_reduce_both_block_add(self):
-        """EXIT + REDUCE + ADD 같은 종목 → 둘 다 ADD 제거 (EXIT 와 REDUCE 모두 유지)."""
+    def test_exit_and_reduce_and_add_keeps_only_exit(self):
+        """EXIT + REDUCE + ADD 같은 종목 → EXIT 만 유지 (REDUCE, ADD 모두 제거).
+
+        새 정책: EXIT+REDUCE 동일 코드 시 REDUCE 제거(UNIQUE 위반 방지),
+        그 다음 EXIT(매도) + ADD 충돌로 ADD 제거. 결과적으로 EXIT 만 남음.
+        """
         decisions = [
             {"type": "EXIT", "stock_code": "068270"},
             {"type": "REDUCE", "stock_code": "068270", "position_pct": 0.05},
@@ -236,9 +243,8 @@ class TestResolveSameCodeConflicts(unittest.TestCase):
         ]
         resolved = _resolve_same_code_conflicts(decisions)
         types = [d["type"] for d in resolved]
-        self.assertNotIn("ADD", types, "ADD 가 제거되어야 함")
-        self.assertIn("EXIT", types)
-        self.assertIn("REDUCE", types)
+        self.assertEqual(types, ["EXIT"],
+                         f"EXIT 만 남아야 함, REDUCE+ADD 모두 제거 (got {types})")
 
 
 class TestBuildFinalDecisionsTypeRestriction(unittest.TestCase):
