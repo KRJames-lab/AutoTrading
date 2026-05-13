@@ -1,7 +1,11 @@
-"""한국투자증권 OpenAPI 서비스 (모의투자)
+"""한국투자증권 OpenAPI 서비스 (모의/실전 모드 분기)
 
 API 문서: https://apiportal.koreainvestment.com/apiservice
-모의투자 베이스 URL: https://openapivts.koreainvestment.com:29443
+- 모의투자: https://openapivts.koreainvestment.com:29443
+- 실전투자: https://openapi.koreainvestment.com:9443
+
+모드 결정: 환경변수 `KIS_MODE` (demo|live, 기본 demo).
+실전 전환 시 .env 의 KIS_MODE=live 설정 + 실전 계정 KEY/SECRET 으로 교체.
 """
 import logging
 import os
@@ -18,8 +22,43 @@ logger = logging.getLogger(__name__)
 
 load_dotenv()
 
-# 모의투자 베이스 URL
-BASE_URL = "https://openapivts.koreainvestment.com:29443"
+# 모드별 BASE_URL
+_DEMO_BASE_URL = "https://openapivts.koreainvestment.com:29443"
+_LIVE_BASE_URL = "https://openapi.koreainvestment.com:9443"
+
+# 시세성 TR-ID (FH*, CT*) 는 모의/실전 공통이라 분기 없음.
+# 주문/계좌성 TR-ID 만 분기 (V → T 또는 V → C).
+# 체결 내역(daily_ccld): 모의 V → 실전 C 라는 특이 케이스.
+_TR_IDS = {
+    "demo": {
+        "buy_order":  "VTTC0802U",
+        "sell_order": "VTTC0801U",
+        "cancel":     "VTTC0803U",
+        "balance":    "VTTC8434R",
+        "unfilled":   "VTTC8036R",
+        "psbl_order": "VTTC8908R",
+        "daily_ccld": "VTSC9215R",
+    },
+    "live": {
+        "buy_order":  "TTTC0802U",
+        "sell_order": "TTTC0801U",
+        "cancel":     "TTTC0803U",
+        "balance":    "TTTC8434R",
+        "unfilled":   "TTTC8036R",
+        "psbl_order": "TTTC8908R",
+        "daily_ccld": "CTSC9215R",  # 실전만 'C' 접두
+    },
+}
+
+# 모드별 rate limit (초). 모의 초당 2건 제한 → 1.0초 여유.
+# 실전 초당 20건 제한 → 0.05초.
+_RATE_LIMITS = {
+    "demo": 1.0,
+    "live": 0.05,
+}
+
+# 후방 호환: 기존 `from services.kis_api import BASE_URL` 사용처 대비 (모의 기본값).
+BASE_URL = _DEMO_BASE_URL
 
 
 class KISApiService:
@@ -44,18 +83,37 @@ class KISApiService:
             return cls._instance
 
     def __init__(self):
+        # 모드 결정: 환경변수 KIS_MODE (demo|live). 누락/오타 시 demo 로 fallback.
+        raw_mode = os.getenv("KIS_MODE", "demo").strip().lower()
+        if raw_mode not in ("demo", "live"):
+            logger.warning(
+                "[KIS] KIS_MODE=%r 가 demo/live 가 아님 — demo 로 fallback",
+                raw_mode,
+            )
+            raw_mode = "demo"
+        self._mode = raw_mode
+        self._tr_ids = _TR_IDS[self._mode]
+        base_url = _LIVE_BASE_URL if self._mode == "live" else _DEMO_BASE_URL
+
         self._app_key = os.getenv("KIS_APP_KEY", "")
         self._app_secret = os.getenv("KIS_APP_SECRET", "")
         self._account_no = os.getenv("KIS_ACCOUNT_NO", "")
         self._access_token = ""
         self._token_expires_at = datetime.min
         self._token_lock = threading.Lock()  # 토큰 갱신 동시 접근 방지
-        self._client = httpx.Client(base_url=BASE_URL, timeout=30)
+        self._client = httpx.Client(base_url=base_url, timeout=30)
 
-        # KIS API rate limit 방지: 모의투자 초당 2건 제한 → 요청 간 최소 1.0초 (여유 확보)
-        self._min_request_interval = 1.0
+        # KIS API rate limit (모드별):
+        #   - demo: 초당 2건 → 1.0초 (여유 확보)
+        #   - live: 초당 20건 → 0.05초
+        self._min_request_interval = _RATE_LIMITS[self._mode]
         self._last_request_time = 0.0
         self._rate_lock = threading.Lock()
+
+        logger.info(
+            "[KIS] 초기화 — mode=%s, base_url=%s, rate_interval=%.2fs",
+            self._mode, base_url, self._min_request_interval,
+        )
 
         # 현재가 캐시: {stock_code: (result_dict, timestamp)}
         self._price_cache: dict[str, tuple[dict, float]] = {}
@@ -65,14 +123,28 @@ class KISApiService:
         # 휴장일 캐시: {YYYYMMDD: is_open(bool) | Exception}.
         # KIS 권고에 따라 1일 1회 호출. 영구 오류(rt_cd != "0", 빈 output)도
         # 캐시에 저장해 동일 날짜 재호출 시 즉시 재발생시킨다 (KIS quota 절약).
+        #
+        # 락 분리 (데드락 방지):
+        # - _holiday_cache_lock: 캐시 조회/갱신만. 짧게 잡고 빨리 놓음.
+        # - _holiday_api_lock: API 호출 직렬화 (동일 날짜 중복 호출 방지).
+        #   rate_lock/token_lock 진입은 이 락 안에서 안전하게 수행.
+        # 이전 구조는 holiday_cache_lock 안에서 _wait_rate_limit() 호출로
+        # holiday_lock → rate_lock 잠금이 발생, 다른 경로의 rate_lock → ...
+        # → holiday_lock 과 교차할 경우 데드락 위험이 존재했다.
         self._holiday_cache: dict[str, bool | Exception] = {}
         self._holiday_cache_lock = threading.Lock()
+        self._holiday_api_lock = threading.Lock()
 
         if not self._app_key or not self._app_secret:
             raise ValueError(
                 "[KIS] APP_KEY 또는 APP_SECRET이 .env에 설정되지 않았습니다. "
                 "KIS_APP_KEY, KIS_APP_SECRET 환경 변수를 확인하세요."
             )
+
+    @property
+    def mode(self) -> str:
+        """현재 KIS 모드 ('demo' | 'live'). 외부 코드에서 분기 시 사용."""
+        return self._mode
 
     def close(self):
         """HTTP 클라이언트 종료"""
@@ -725,16 +797,28 @@ class KISApiService:
                 (2) 서버 응답이 도달했으나 rt_cd != "0" 등 영구 오류인 경우.
                 두 경우 모두 호출자가 fallback 처리를 수행해야 한다.
 
-        Lock을 함수 전체 임계 구간으로 확장하여 동일 날짜 동시 호출 시
-        중복 API 호출을 방지한다 (KIS 1일 1회 권고 준수).
+        락 분리 (데드락 방지):
+        1) _holiday_cache_lock: 캐시 조회/갱신만 짧게 점유.
+        2) _holiday_api_lock: API 호출 직렬화 (동일 날짜 중복 호출 방지,
+           KIS 1일 1회 권고 준수). rate_lock/token_lock 은 이 락 안에서 안전 호출.
         """
         if date_str is None:
             date_str = datetime.now().strftime("%Y%m%d")
 
+        # 1차: 빠른 캐시 조회 (락 짧게)
         with self._holiday_cache_lock:
             cached = self._holiday_cache.get(date_str)
+        if cached is not None:
+            if isinstance(cached, Exception):
+                raise cached
+            return cached
+
+        # 2차: API 호출 직렬화. 다른 스레드가 같은 날짜 호출 중이면 대기.
+        # 진입 후 double-check 로 대기 중 캐시가 채워졌을 가능성 점검.
+        with self._holiday_api_lock:
+            with self._holiday_cache_lock:
+                cached = self._holiday_cache.get(date_str)
             if cached is not None:
-                # 영구 오류는 캐시된 예외를 즉시 재발생 (재호출 무의미)
                 if isinstance(cached, Exception):
                     raise cached
                 return cached
@@ -775,7 +859,8 @@ class KISApiService:
                         f"[KIS] chk-holiday API 에러 rt_cd={rt_cd} "
                         f"msg={body.get('msg1', '')}"
                     )
-                    self._holiday_cache[date_str] = err
+                    with self._holiday_cache_lock:
+                        self._holiday_cache[date_str] = err
                     raise err
 
                 output = body.get("output", []) or body.get("output1", [])
@@ -783,13 +868,15 @@ class KISApiService:
                     err = RuntimeError(
                         f"[KIS] chk-holiday output 비어있음 ({date_str})"
                     )
-                    self._holiday_cache[date_str] = err
+                    with self._holiday_cache_lock:
+                        self._holiday_cache[date_str] = err
                     raise err
 
                 entry = output[0]
                 opnd_yn = (entry.get("opnd_yn", "") or "").upper()
                 is_open = opnd_yn == "Y"
-                self._holiday_cache[date_str] = is_open
+                with self._holiday_cache_lock:
+                    self._holiday_cache[date_str] = is_open
 
                 logger.info(
                     "[KIS] 영업일 조회 (%s): %s",
@@ -803,8 +890,21 @@ class KISApiService:
             )
 
     @retry_on_network_error(max_retries=1, base_delay=2.0)
-    def get_daily_ccld(self) -> list[dict]:
-        """일별 체결 내역 조회 (모의투자)"""
+    def get_daily_ccld(self, order_no: str | None = None) -> list[dict]:
+        """일별 체결 내역 조회 (모의/실전 공통, TR-ID 자동 분기).
+
+        실전 모드(KIS_MODE=live)에선 잔고 비교 대신 이 API 로 주문번호별
+        체결 여부를 정확히 확인할 수 있다. 모의 모드는 응답 신뢰성이
+        떨어질 수 있으므로 운영 코드에서는 잔고 비교 방식을 병행한다.
+
+        Args:
+            order_no: 특정 주문번호(ODNO) 만 필터링. None 이면 전체 체결 내역.
+
+        Returns:
+            체결 내역 list. 각 항목:
+                stock_code, stock_name, side(buy|sell),
+                order_qty, filled_qty, avg_price, order_no
+        """
         if not self._account_no:
             return []
 
@@ -817,7 +917,7 @@ class KISApiService:
             self._wait_rate_limit()
             resp = self._client.get(
                 "/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
-                headers=self._headers("VTSC9215R"),
+                headers=self._headers(self._tr_ids["daily_ccld"]),
                 params={
                     "CANO": acnt_parts[0],
                     "ACNT_PRDT_CD": acnt_parts[1] if len(acnt_parts) > 1 else "01",
@@ -828,7 +928,7 @@ class KISApiService:
                     "PDNO": "",
                     "CCLD_DVSN": "01",
                     "ORD_GNO_BRNO": "",
-                    "ODNO": "",
+                    "ODNO": order_no or "",  # 특정 주문번호 필터 (빈 값이면 전체)
                     "INQR_DVSN_3": "00",
                     "INQR_DVSN_1": "",
                     "CTX_AREA_FK100": "",
@@ -849,6 +949,7 @@ class KISApiService:
                     "order_qty": int(float(item.get("ord_qty") or 0)),
                     "filled_qty": int(float(item.get("tot_ccld_qty") or 0)),
                     "avg_price": int(float(item.get("avg_prvs") or 0)),
+                    "order_no": item.get("odno", "") or item.get("orgn_odno", ""),
                 }
                 for item in items
             ]
@@ -868,7 +969,7 @@ class KISApiService:
             self._wait_rate_limit()
             resp = self._client.get(
                 "/uapi/domestic-stock/v1/trading/inquire-psbl-order",
-                headers=self._headers("VTTC8908R"),
+                headers=self._headers(self._tr_ids["psbl_order"]),
                 params={
                     "CANO": acnt_parts[0],
                     "ACNT_PRDT_CD": acnt_parts[1] if len(acnt_parts) > 1 else "01",
@@ -1022,7 +1123,7 @@ class KISApiService:
     ) -> dict:
         """주문 실행"""
         # 모의투자 TR ID
-        tr_id = "VTTC0802U" if side == "buy" else "VTTC0801U"
+        tr_id = self._tr_ids["buy_order"] if side == "buy" else self._tr_ids["sell_order"]
 
         if not self._account_no:
             logger.error("[KIS] 계좌번호가 설정되지 않았습니다.")
@@ -1114,7 +1215,7 @@ class KISApiService:
             self._wait_rate_limit()
             resp = self._client.get(
                 "/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl",
-                headers=self._headers("VTTC8036R"),
+                headers=self._headers(self._tr_ids["unfilled"]),
                 params={
                     "CANO": acnt_parts[0],
                     "ACNT_PRDT_CD": acnt_parts[1] if len(acnt_parts) > 1 else "01",
@@ -1166,7 +1267,7 @@ class KISApiService:
             self._wait_rate_limit()
             resp = self._client.post(
                 "/uapi/domestic-stock/v1/trading/order-rvsecncl",
-                headers=self._headers("VTTC0803U"),
+                headers=self._headers(self._tr_ids["cancel"]),
                 json={
                     "CANO": acnt_parts[0],
                     "ACNT_PRDT_CD": acnt_parts[1] if len(acnt_parts) > 1 else "01",
@@ -1209,7 +1310,7 @@ class KISApiService:
             self._wait_rate_limit()
             resp = self._client.get(
                 "/uapi/domestic-stock/v1/trading/inquire-balance",
-                headers=self._headers("VTTC8434R"),
+                headers=self._headers(self._tr_ids["balance"]),
                 params={
                     "CANO": acnt_parts[0],
                     "ACNT_PRDT_CD": acnt_parts[1] if len(acnt_parts) > 1 else "01",

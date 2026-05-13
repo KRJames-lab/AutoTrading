@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 # 모니터링 1분 주기 기준 — 주기 변경 시 함께 조정 필요
 SELL_RETRY_COOLDOWN = 15  # 1분 x 15 = 15분
 SELL_SUBMITTED_COOLDOWN = 360  # 1분 x 360 = 6시간 (장 마감까지 재처리 방지)
+# 부분 체결 시 잔여분 재시도까지 대기 사이클 (옵션 B: 2분 안정화 후 재시도)
+# 실전 모드의 _reconcile_via_ccld 가 부분 체결을 감지하면 적용.
+FAST_RETRY_COOLDOWN = 2  # 1분 x 2 = 2분
 
 
 def _normalize_tick_price(price: int, round_down: bool = True) -> int:
@@ -79,6 +82,10 @@ class MonitorAgent(BaseAgent):
         # 사이클 카운터 — 장 시작 첫 사이클 감지용 (_check_holdings 쿨다운 클리어)
         # P2 호출 빈도는 datetime 기반(check()에서 minute % 5)으로 분리됨
         self._cycle_count = 0
+        # 매도 주문 접수 후 체결 확인 대기 종목 (B7 — 즉시 portfolio 제거 금지).
+        # 매 사이클 시작 시 _reconcile_pending_sells 가 KIS 잔고로 체결 확인.
+        # {stock_code: {stock_name, ordered_qty, pre_sell_qty, order_no, submitted_at}}
+        self._pending_sells: dict[str, dict] = {}
 
     @property
     def name(self) -> str:
@@ -96,10 +103,24 @@ class MonitorAgent(BaseAgent):
         # TODO: 실사용처 연결 시 아래 플래그로 호출 분기
         self._include_p2 = (datetime.now().minute % 5 == 0)
 
-        # 장 시작 첫 사이클: 전날 잔여 쿨다운 초기화 (장 종료 후 잔류 방지)
-        if self._cycle_count == 1 and self._sell_cooldowns:
-            logger.info("[모니터링] 장 시작 — 전날 쿨다운 %d건 초기화", len(self._sell_cooldowns))
-            self._sell_cooldowns.clear()
+        # 장 시작 첫 사이클: 전날 잔여 쿨다운/매도 대기 초기화 (장 종료 후 잔류 방지)
+        if self._cycle_count == 1:
+            if self._sell_cooldowns:
+                logger.info(
+                    "[모니터링] 장 시작 — 전날 쿨다운 %d건 초기화",
+                    len(self._sell_cooldowns),
+                )
+                self._sell_cooldowns.clear()
+            if self._pending_sells:
+                logger.info(
+                    "[모니터링] 장 시작 — 전날 매도 대기 %d건 초기화 "
+                    "(reconcile_orders 가 잔고 동기화 담당)",
+                    len(self._pending_sells),
+                )
+                self._pending_sells.clear()
+
+        # 매도 접수 종목의 체결 여부 확인 → 체결되면 portfolio 제거 (B7)
+        self._reconcile_pending_sells()
 
         now = datetime.now()
         market_open = now.replace(hour=9, minute=0, second=0)
@@ -565,6 +586,171 @@ class MonitorAgent(BaseAgent):
         except Exception as e:
             logger.warning("[ATR 충원] %s(%s) 실패: %s", stock_name, stock_code, e)
 
+    def _reconcile_pending_sells(self) -> None:
+        """매도 접수 종목의 체결 여부 확인 → 체결되면 portfolio 제거 (B7).
+
+        _execute_sell 이 접수 성공 시 _pending_sells 에 등록. 매 사이클 시작 시
+        이 메서드가 모드별로 다른 방식으로 체결을 확인:
+
+        - **실전 (KIS_MODE=live)**: get_daily_ccld(order_no) 로 주문번호별 체결
+          내역을 직접 조회. 외부 거래(수동 매매)와 섞여도 정확. (1단계)
+        - **모의 (KIS_MODE=demo)**: 잔고 비교로 추론. 단순하고 안전.
+
+        체결 시 portfolio 제거 + _pending_sells/cooldown 해제. 미체결은 대기 유지
+        (SELL_SUBMITTED_COOLDOWN 360 사이클 = 6시간 안에 체결되지 않으면 장 마감
+        시점에 _reconcile_orders 가 미체결 주문 취소 담당).
+        """
+        if not self._pending_sells:
+            return
+        if self._kis is None:
+            return
+        mode = getattr(self._kis, "mode", "demo")
+        if mode == "live":
+            self._reconcile_via_ccld()
+        else:
+            self._reconcile_via_balance()
+
+    def _reconcile_via_balance(self) -> None:
+        """잔고 비교 방식 — 모의 모드 / 체결 내역 API 미가용 시.
+
+        판정식: current_qty <= pre_sell_qty - ordered_qty 면 전량 체결.
+        부분 체결은 미체결로 보수 판정 (다음 사이클 재확인).
+        """
+        try:
+            balance = self._kis.get_balance()
+        except Exception as e:
+            logger.warning("[매도 정산] 잔고 조회 실패: %s", e)
+            return
+        if "error" in balance:
+            logger.warning("[매도 정산] 잔고 응답 오류: %s", balance.get("error"))
+            return
+        holdings_map = {
+            h["stock_code"]: int(h.get("quantity", 0) or 0)
+            for h in balance.get("holdings", [])
+        }
+        cleared: list[str] = []
+        for stock_code, info in list(self._pending_sells.items()):
+            current_qty = holdings_map.get(stock_code, 0)
+            pre_sell_qty = info["pre_sell_qty"]
+            ordered_qty = info["ordered_qty"]
+            target_after = pre_sell_qty - ordered_qty
+            if current_qty <= target_after:
+                logger.info(
+                    "[매도 정산] %s 체결 확인 (잔고 %d ≤ 매도전 %d - 주문 %d) → portfolio 제거",
+                    info.get("stock_name", stock_code),
+                    current_qty, pre_sell_qty, ordered_qty,
+                )
+                try:
+                    self._db.remove_portfolio(stock_code)
+                except Exception as e:
+                    logger.error("[매도 정산] %s portfolio 제거 실패: %s", stock_code, e)
+                cleared.append(stock_code)
+            else:
+                logger.debug(
+                    "[매도 정산] %s 미체결 대기 (잔고 %d > 매도전 %d - 주문 %d)",
+                    info.get("stock_name", stock_code),
+                    current_qty, pre_sell_qty, ordered_qty,
+                )
+        for code in cleared:
+            self._pending_sells.pop(code, None)
+            self._sell_cooldowns.pop(code, None)
+
+    def _reconcile_via_ccld(self) -> None:
+        """체결 내역 API 방식 — 실전 모드 (주문번호별 정확 확인).
+
+        주문번호별로 KIS get_daily_ccld(order_no) 를 호출해 체결 수량을 받는다.
+        외부 수동 매매 등으로 잔고가 흔들려도 주문번호 기준이라 흔들리지 않음.
+
+        분기:
+        - filled_qty >= ordered_qty : 전량 체결 → portfolio 제거 + 정리
+        - 0 < filled_qty < ordered_qty : 부분 체결 → 대기 (2단계에서 빠른 재시도 도입 예정)
+        - filled_qty == 0 또는 응답 없음 : 완전 미체결 → 대기
+        - order_no 누락 (구버전 등) : 잔고 비교로 폴백 (안전망)
+        """
+        cleared: list[str] = []          # 전량 체결 — pending pop + cooldown 해제
+        partial_cleared: list[str] = []   # 부분 체결 — pending pop + cooldown 단축
+        fallback_codes: list[str] = []
+        for stock_code, info in list(self._pending_sells.items()):
+            order_no = info.get("order_no") or ""
+            if not order_no:
+                # 주문번호 없음 — 구버전 _pending_sells 항목 또는 접수 실패 흔적.
+                # 잔고 비교 폴백 대상으로 마킹해 본 루프 후 한 번에 처리.
+                fallback_codes.append(stock_code)
+                continue
+            try:
+                ccld = self._kis.get_daily_ccld(order_no=order_no)
+            except Exception as e:
+                logger.warning(
+                    "[매도 정산][CCLD] %s 체결 내역 조회 실패: %s — 다음 사이클 재시도",
+                    info.get("stock_name", stock_code), e,
+                )
+                continue
+            rel = [c for c in ccld if c.get("stock_code") == stock_code]
+            if not rel:
+                logger.debug(
+                    "[매도 정산][CCLD] %s 체결 내역 없음 (order_no=%s) — 미체결 대기",
+                    info.get("stock_name", stock_code), order_no,
+                )
+                continue
+            filled = sum(int(c.get("filled_qty", 0) or 0) for c in rel)
+            ordered = info["ordered_qty"]
+            if filled >= ordered:
+                logger.info(
+                    "[매도 정산][CCLD] %s 전량 체결 (%d/%d, order_no=%s) → portfolio 제거",
+                    info.get("stock_name", stock_code), filled, ordered, order_no,
+                )
+                try:
+                    self._db.remove_portfolio(stock_code)
+                except Exception as e:
+                    logger.error(
+                        "[매도 정산][CCLD] %s portfolio 제거 실패: %s",
+                        stock_code, e,
+                    )
+                cleared.append(stock_code)
+            elif filled > 0:
+                # 부분 체결 — portfolio 에서 체결된 수량만 차감(평균단가 유지),
+                # _pending_sells 에서 제거(이번 주문은 끝남), cooldown 을 FAST_RETRY
+                # 로 단축해 잔여분에 대한 매도 신호가 빠르게 재발생할 수 있도록 함.
+                remaining = ordered - filled
+                logger.warning(
+                    "[매도 정산][CCLD] %s 부분 체결 %d/%d (order_no=%s) — "
+                    "portfolio %d주 차감, 잔여 %d주 빠른 재시도 (cooldown %d 사이클)",
+                    info.get("stock_name", stock_code),
+                    filled, ordered, order_no, filled, remaining, FAST_RETRY_COOLDOWN,
+                )
+                try:
+                    self._db.decrement_portfolio_qty(stock_code, filled)
+                except Exception as e:
+                    logger.error(
+                        "[매도 정산][CCLD] %s portfolio 부분 차감 실패: %s",
+                        stock_code, e,
+                    )
+                partial_cleared.append(stock_code)
+            else:
+                logger.debug(
+                    "[매도 정산][CCLD] %s 미체결 (order_no=%s) — 대기",
+                    info.get("stock_name", stock_code), order_no,
+                )
+
+        for code in cleared:
+            self._pending_sells.pop(code, None)
+            self._sell_cooldowns.pop(code, None)
+
+        for code in partial_cleared:
+            self._pending_sells.pop(code, None)
+            # 잔여분 빠른 재시도 — cooldown 을 2 사이클로 단축 (덮어쓰기).
+            # 손절/트레일링 평가는 portfolio 의 차감 후 수량 기준으로 계속 진행되며,
+            # 매도 신호가 발생하면 cooldown 만료 후 _execute_sell 재호출됨.
+            self._sell_cooldowns[code] = FAST_RETRY_COOLDOWN
+
+        # order_no 누락 항목 — 잔고 비교 안전망 (실전 모드라도 fallback)
+        if fallback_codes:
+            logger.info(
+                "[매도 정산][CCLD] order_no 누락 %d건 — 잔고 비교 폴백",
+                len(fallback_codes),
+            )
+            self._reconcile_via_balance()
+
     def _execute_sell(self, holding: dict, alert: dict) -> dict:
         """알림 트리거 시 즉시 매도"""
         stock_code = holding.get("stock_code", "")
@@ -604,23 +790,28 @@ class MonitorAgent(BaseAgent):
         }
 
         if status == "EXECUTED":
-            # 매도 주문 접수 성공 시 DB 포트폴리오에서 즉시 제거한다.
-            # (save_trade_execution 과 remove_portfolio 를 한 트랜잭션으로 묶어
-            #  매도 기록과 보유 목록 갱신이 원자적으로 반영되도록 한다)
-            # 이전 설계: 잔고 검증 주기에서 반영 → 프로세스 재시작 시 cooldown 소실로
-            # 같은 종목에 중복 매도 주문이 나갈 수 있었음.
+            # B7: 매도 접수 성공 → 즉시 portfolio 제거하지 않고 체결 확인 후 제거.
+            # 매도 주문은 가격 미도달/VI/장 마감 등으로 실제 체결되지 않을 수 있다.
+            # 즉시 제거하면 미체결 시 다음 사이클의 손절/트레일링이 그 종목을 놓치고
+            # 잔고-portfolio 불일치도 발생한다. _pending_sells 에 등록 후 매 사이클
+            # 시작의 _reconcile_pending_sells 가 KIS 잔고로 체결 여부 확인.
             try:
-                with self._db.transaction():
-                    self._db.save_trade_execution(execution)
-                    self._db.remove_portfolio(stock_code)
+                self._db.save_trade_execution(execution)
             except Exception as e:
-                logger.error("[자동 매도] 포트폴리오 갱신 트랜잭션 실패: %s — 실행 기록만 저장 시도", e)
-                try:
-                    self._db.save_trade_execution(execution)
-                except Exception as inner_e:
-                    logger.error("[자동 매도] 실행 기록 저장도 실패: %s", inner_e)
+                logger.error("[자동 매도] 실행 기록 저장 실패: %s", e)
             self._sell_cooldowns[stock_code] = SELL_SUBMITTED_COOLDOWN
-            logger.info("[매도 주문] %s 접수 완료 — 포트폴리오에서 즉시 제거", stock_name)
+            pre_sell_qty = int(holding.get("quantity", 0) or 0)
+            self._pending_sells[stock_code] = {
+                "stock_name": stock_name,
+                "ordered_qty": int(quantity),
+                "pre_sell_qty": pre_sell_qty,
+                "order_no": order_result.get("order_no", ""),
+                "submitted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            logger.info(
+                "[매도 주문] %s 접수 완료 (%d주, 매도전 %d) — 체결 확인 후 portfolio 제거",
+                stock_name, quantity, pre_sell_qty,
+            )
         else:
             # 실패 시 실행 기록만 저장
             self._db.save_trade_execution(execution)

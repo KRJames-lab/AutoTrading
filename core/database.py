@@ -1,10 +1,13 @@
 """SQLite 데이터베이스 관리 (WAL 모드 - 동시 읽기/쓰기 안전)"""
 import json
+import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 class Database:
@@ -281,8 +284,11 @@ class Database:
             except sqlite3.OperationalError:
                 pass
 
-            # 마이그레이션: type, sell_target_pct 컬럼 추가 (REDUCE 부분 매도 지원)
-            # - REDUCE 결정의 매니저 의도(잔존 목표 비중) 를 코드 수준에서 보존하기 위함
+            # 마이그레이션: type, sell_target_pct, pre_order_qty 컬럼 추가
+            # - type/sell_target_pct: REDUCE 부분 매도 지원 (매니저 잔존 목표 비중 보존)
+            # - pre_order_qty: 동시호가 주문 직전 보유량 기록. 매수 전 보유량 + 주문량 ≤
+            #   현재 잔고 인지 판정해 "이미 보유 중인 종목의 신규 주문" 을 미체결로
+            #   잘못 판정하는 케이스를 차단 (예: 50주 보유 + 30주 신규 → 50 ≥ 30 오판).
             # - 기존 PENDING 워치리스트는 type 정보가 없어 안전하지 않으므로 1회만 EXPIRED 처리
             #
             # NOTE (트랜잭션 경계): _init_tables 의 첫 executescript 와 이후 ALTER 들은
@@ -290,7 +296,7 @@ class Database:
             # 따라서 _init_tables 전체가 하나의 원자 트랜잭션은 아니다. ALTER 실패 후
             # 가드 키 INSERT 만 성공하는 silent fail 시나리오를 막기 위해 ALTER 실패는
             # 명시적으로 raise 하고, "duplicate column name" 메시지만 무시한다.
-            for col_def in ("type TEXT", "sell_target_pct REAL"):
+            for col_def in ("type TEXT", "sell_target_pct REAL", "pre_order_qty INTEGER"):
                 try:
                     conn.execute(f"ALTER TABLE watchlist ADD COLUMN {col_def}")
                 except sqlite3.OperationalError as e:
@@ -476,7 +482,17 @@ class Database:
         """포트폴리오 종목 추가/갱신 (매수 시)"""
         with self._connect() as conn:
             current_price = holding.get("current_price") or holding["avg_price"]
-            highest = holding.get("highest_price") or current_price
+            # falsy 함정 회피: None / 0 / 음수는 모두 current_price (신규 매수가)
+            # 를 초기 고점으로 사용. `or` 단독은 명시적 0.0 도 우회 처리하지만
+            # 양수 체크를 명시해 의도 명확화 (G 메커니즘이 이후 사이클 승격 담당).
+            highest_raw = holding.get("highest_price")
+            highest = (
+                highest_raw
+                if isinstance(highest_raw, (int, float))
+                and not isinstance(highest_raw, bool)
+                and highest_raw > 0
+                else current_price
+            )
             avg = holding["avg_price"]
             profit_pct = (current_price / avg - 1) if avg > 0 else 0
 
@@ -509,11 +525,46 @@ class Database:
         with self._connect() as conn:
             conn.execute("DELETE FROM portfolio WHERE stock_code = ?", (stock_code,))
 
+    def decrement_portfolio_qty(self, stock_code: str, sold_qty: int):
+        """부분 매도 시 portfolio 수량 차감 (평균단가 유지).
+
+        매도는 보유 평균단가에 영향을 주지 않으므로 quantity 만 감소시킨다.
+        차감 결과 0 이하가 되면 (이론상 발생 X) 안전망으로 행 자체를 제거한다.
+        SELECT + UPDATE/DELETE 가 동일 _connect 트랜잭션 안이라 race 가 없다.
+        """
+        if sold_qty <= 0:
+            return
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT quantity FROM portfolio WHERE stock_code = ?",
+                (stock_code,),
+            ).fetchone()
+            if row is None:
+                return
+            new_qty = int(row["quantity"]) - int(sold_qty)
+            if new_qty <= 0:
+                # 방어적 처리 — 부분 체결 분기에서는 이 케이스가 발생하면 안 되지만
+                # (전량 체결 분기가 별도 처리), 잘못된 입력 대비 안전망.
+                conn.execute(
+                    "DELETE FROM portfolio WHERE stock_code = ?", (stock_code,),
+                )
+            else:
+                conn.execute(
+                    """UPDATE portfolio SET
+                           quantity = ?,
+                           updated_at = datetime('now', 'localtime')
+                       WHERE stock_code = ?""",
+                    (new_qty, stock_code),
+                )
+
     def update_portfolio_prices(self, prices: dict[str, float]):
         """현재가 일괄 갱신 (G 옵션 미적용 — 단순 highest_price MAX 패턴)
 
-        Note: 운영 모니터링에서는 update_portfolio_g_state 를 사용한다.
-        이 메서드는 G 로직을 우회하는 단순 가격 갱신 (테스트/유틸 용도).
+        ⚠ 운영 코드(agents/executors/*)에서 호출 금지.
+        이 메서드는 G(고점 확정) 메커니즘을 우회하는 단순 MAX 패턴이라
+        호출 시 단발 스파이크가 트레일링 발동가를 오염시킨다.
+        모니터링/매매 흐름에서는 반드시 update_portfolio_g_state 를 사용할 것.
+        (현재 호출처: tests/test_database.py 뿐 — 회귀 검증 목적)
 
         Args:
             prices: {"005930": 72000, "000660": 148000, ...}
@@ -719,10 +770,40 @@ class Database:
     # ================================================================
 
     def save_watchlist(self, items: list[dict]):
-        """당일 워치리스트 벌크 저장 (기존 당일 데이터 삭제 후 삽입)"""
+        """당일 워치리스트 벌크 저장 (기존 당일 데이터 삭제 후 삽입).
+
+        진입점 dedup: 같은 (date, stock_code) 쌍이 두 번 이상 들어오면
+        UNIQUE(date, stock_code) 위반으로 트랜잭션 전체 롤백되어 당일
+        워치리스트가 통째로 사라지는 침묵 실패가 발생한다 (패턴 #17).
+        risk.py 의 _resolve_same_code_conflicts 는 분석 체인 내부 호출만
+        보호하므로, 다른 경로(재분석/직접 호출 등) 대비 마지막 방어선을 둠.
+        정책: 마지막 항목 유지(가장 최근 결정이 가장 정확하다는 가정).
+        """
         if not items:
             return
         date = items[0].get("date", datetime.now().strftime("%Y-%m-%d"))
+
+        # (date, stock_code) 중복 제거 — 마지막 항목 유지. dict 의 setitem 이
+        # 기존 키 갱신 시 삽입 순서를 유지하므로 OrderedDict 불필요.
+        deduped: dict[tuple[str, str], dict] = {}
+        dup_count = 0
+        for item in items:
+            code = item.get("stock_code", "")
+            if not code:
+                logger.warning("[DB] save_watchlist: stock_code 없는 항목 스킵: %r", item)
+                continue
+            key = (item.get("date", date), code)
+            if key in deduped:
+                dup_count += 1
+                logger.warning(
+                    "[DB] save_watchlist 중복 (date=%s, stock_code=%s) — 마지막 항목 유지 "
+                    "(UNIQUE 침묵 롤백 방어)",
+                    key[0], code,
+                )
+            deduped[key] = item
+        if dup_count > 0 or len(deduped) != len(items):
+            items = list(deduped.values())
+
         with self._connect() as conn:
             conn.execute("DELETE FROM watchlist WHERE date = ?", (date,))
             for item in items:
@@ -758,10 +839,30 @@ class Database:
 
         기존 체결(FILLED/SOLD) 항목은 보존하고,
         이미 동일 종목이 체결 상태로 존재하면 중복 추가하지 않는다.
+        진입점 dedup: save_watchlist 와 동일하게 (date, stock_code) 중복 제거.
         """
         if not items:
             return
         date = items[0].get("date", datetime.now().strftime("%Y-%m-%d"))
+
+        # (date, stock_code) 중복 제거 — 마지막 항목 유지 (save_watchlist 와 동형).
+        deduped: dict[tuple[str, str], dict] = {}
+        for item in items:
+            code = item.get("stock_code", "")
+            if not code:
+                logger.warning("[DB] save_reanalysis_watchlist: stock_code 없는 항목 스킵")
+                continue
+            key = (item.get("date", date), code)
+            if key in deduped:
+                logger.warning(
+                    "[DB] save_reanalysis_watchlist 중복 (date=%s, stock_code=%s) — "
+                    "마지막 항목 유지",
+                    key[0], code,
+                )
+            deduped[key] = item
+        if len(deduped) != len(items):
+            items = list(deduped.values())
+
         with self._connect() as conn:
             # 실패 항목만 삭제
             conn.execute(
@@ -867,6 +968,20 @@ class Database:
             conn.execute(
                 "UPDATE watchlist SET status = 'EXPIRED' WHERE date = ? AND status = 'PENDING'",
                 (date,),
+            )
+
+    def set_pre_order_qty(self, date: str, stock_code: str, pre_order_qty: int):
+        """동시호가 주문 직전 보유량 기록 (체결 판정 정확화 + 감사 추적).
+
+        체결 확인 시 `current_qty - pre_order_qty >= ordered_qty` 비교로 판정해
+        "이미 보유 중인 종목에 추가 매수 주문" 케이스의 오판을 방지한다.
+        (예: 50주 보유 + 30주 신규 동시호가 → 잔고 50 >= 30 이라 미체결인데
+        체결로 잘못 판정되어 평균단가 오염되는 버그.)
+        """
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE watchlist SET pre_order_qty = ? WHERE date = ? AND stock_code = ?",
+                (pre_order_qty, date, stock_code),
             )
 
     def get_watchlist_item(self, date: str, stock_code: str) -> dict | None:

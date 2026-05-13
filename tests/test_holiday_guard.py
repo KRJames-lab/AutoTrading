@@ -19,6 +19,7 @@ from services.kis_api import KISApiService
 
 def _make_kis(client_get_side_effect=None, client_get_return_value=None):
     """Create a KISApiService instance without __init__ for unit testing."""
+    from services.kis_api import _TR_IDS  # local import to avoid top-level coupling
     kis = KISApiService.__new__(KISApiService)
     kis._client = MagicMock()
     if client_get_side_effect is not None:
@@ -29,6 +30,7 @@ def _make_kis(client_get_side_effect=None, client_get_return_value=None):
         kis._client.get = MagicMock()
     kis._holiday_cache = {}
     kis._holiday_cache_lock = threading.Lock()
+    kis._holiday_api_lock = threading.Lock()
     kis._rate_lock = threading.Lock()
     kis._last_request_time = 0.0
     kis._min_request_interval = 0.0
@@ -37,6 +39,9 @@ def _make_kis(client_get_side_effect=None, client_get_return_value=None):
     kis._token_lock = threading.Lock()
     kis._app_key = "test_key"
     kis._app_secret = "test_secret"
+    # KIS 모드 분기 필드 (테스트는 demo 모드 가정)
+    kis._mode = "demo"
+    kis._tr_ids = _TR_IDS["demo"]
     return kis
 
 
