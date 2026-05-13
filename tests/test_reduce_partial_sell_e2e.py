@@ -152,8 +152,14 @@ class TestReducePartialSellE2E(unittest.TestCase):
         self.assertAlmostEqual(saved[0]["sell_target_pct"], 0.05)
 
         # ---- 4단계: trading._calc_quantity 호출 ----
+        # setUp 에서 daily_summary 를 "2026-05-08" 고정 날짜로 저장했으므로
+        # _calc_quantity 가 시스템 today 의 summary 를 조회하면 None 반환되어
+        # REDUCE 차단된다. 시스템 날짜 의존을 끊기 위해 명시 전달.
         trading_agent = self._make_trading_agent()
-        qty = TradingAgent._calc_quantity(trading_agent, saved[0])
+        qty = TradingAgent._calc_quantity(
+            trading_agent, saved[0],
+            daily_summary={"total_asset": 30_000_000},
+        )
 
         # current_pct = 19 × 200_000 / 30M = 0.12666...
         # diff = 0.12666 - 0.05 = 0.07666

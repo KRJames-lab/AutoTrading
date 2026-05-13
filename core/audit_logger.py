@@ -22,11 +22,24 @@ class AuditLogger:
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_table()
 
+    def _set_journal_mode(self):
+        """WAL 모드는 DB 파일 헤더에 영속되므로 1회만 설정한다.
+
+        매 커넥션마다 PRAGMA journal_mode=WAL 을 재실행하면 사실상 no-op 이지만
+        불필요한 호출이 누적된다 (core/database.py 패턴과 동일하게 통일).
+        """
+        conn = sqlite3.connect(self._db_path, timeout=30)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.commit()
+        finally:
+            conn.close()
+
     @contextmanager
     def _connect(self):
         conn = sqlite3.connect(self._db_path, timeout=30)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        # busy_timeout 은 connection-level 설정이라 매 커넥션마다 필요.
         conn.execute("PRAGMA busy_timeout=10000")
         try:
             yield conn
@@ -38,6 +51,7 @@ class AuditLogger:
             conn.close()
 
     def _init_table(self):
+        self._set_journal_mode()
         with self._connect() as conn:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS audit_log (

@@ -56,9 +56,13 @@ tmp_*.html
 naver_finsum_*.txt
 *.tmp
 *.bak
+*.corrupted
 
 # 일회성 산출물 이미지
 *.png
 
 # Research 산출물 (코드와 분리)
 RESEARCH/
+
+# Claude Code 런타임 파일
+.claude/scheduled_tasks.lock

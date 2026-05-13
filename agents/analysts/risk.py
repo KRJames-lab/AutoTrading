@@ -113,7 +113,39 @@ def _resolve_same_code_conflicts(decisions: list[dict]) -> list[dict]:
             )
             continue
         resolved.append(d)
-    return resolved
+
+    # ADD + ADD 동일 코드 → position_pct 합산 후 한 건만 유지 (30% 상한 캡).
+    # 매니저가 같은 종목에 ADD 두 개(예: 신규 + 피라미딩)를 별도 항목으로 출력하면
+    # _clip_buy_decisions 가 두 건 모두 합산해 현금 과소 추정 → upper_pass_through
+    # 빈발 등 클리핑 정확도 저하. 미리 합쳐 한 건으로 통합.
+    final_resolved: list[dict] = []
+    add_index_by_code: dict[str, int] = {}
+    for d in resolved:
+        code = d.get("stock_code")
+        if d.get("type") == "ADD" and code:
+            if code in add_index_by_code:
+                first = final_resolved[add_index_by_code[code]]
+                pct_a = first.get("position_pct")
+                pct_b = d.get("position_pct")
+                pa = pct_a if isinstance(pct_a, (int, float)) and not isinstance(pct_a, bool) else 0.0
+                pb = pct_b if isinstance(pct_b, (int, float)) and not isinstance(pct_b, bool) else 0.0
+                raw_total = pa + pb
+                total = min(raw_total, 0.30)
+                if raw_total > 0.30:
+                    logger.warning(
+                        "[리스크] 같은 stock_code=%s ADD 중복 합산=%.3f > 0.30 — 30%% 캡 적용",
+                        code, raw_total,
+                    )
+                final_resolved[add_index_by_code[code]] = {**first, "position_pct": total}
+                logger.warning(
+                    "[리스크] 같은 stock_code=%s 에 ADD 중복 — position_pct 합산=%.3f "
+                    "으로 한 건 통합 (클리핑 정확도 보호)",
+                    code, total,
+                )
+                continue
+            add_index_by_code[code] = len(final_resolved)
+        final_resolved.append(d)
+    return final_resolved
 
 
 def _build_final_decisions(
@@ -150,6 +182,25 @@ def _build_final_decisions(
             new_pct = adj.get("adjusted_pct")
             if isinstance(new_pct, (int, float)) and not isinstance(new_pct, bool):
                 position_pct = new_pct
+
+        # 신규 ADD 22% 캡 (정책 코드 강제 — LLM 환각 차단).
+        # 매니저 컨벤션: 피라미딩 ADD 는 reason 이 "PYRAMIDING: " prefix 로 시작.
+        # 신규 ADD 는 단독으로 최대 22% 까지, 피라미딩 ADD 로만 22%→30% 상한 도달.
+        # 이 캡이 _clip_buy_decisions 의 현금 클리핑보다 먼저 적용되어야 클리핑이
+        # 줄인 비중을 다시 늘릴 수 없음.
+        if dtype == "ADD" and isinstance(position_pct, (int, float)) \
+                and not isinstance(position_pct, bool):
+            reason = d.get("reason", "") or ""
+            is_pyramiding = (
+                isinstance(reason, str) and reason.startswith("PYRAMIDING:")
+            )
+            if not is_pyramiding and position_pct > 0.22:
+                logger.warning(
+                    "[리스크] %s 신규 ADD position_pct=%.3f > 0.22 — 22%% 캡 적용 "
+                    "(피라미딩이면 reason 에 'PYRAMIDING: ' prefix 필요)",
+                    code, position_pct,
+                )
+                position_pct = 0.22
 
         item = {**d, "type": dtype, "action": action}
         if position_pct is not None:
@@ -231,12 +282,15 @@ def _compute_sell_proceeds(
         # 에서 추가되는 것이며 final_decisions 단계에는 존재하지 않는다.
         # trading.py:_calc_sell_quantity 는 watchlist 단계의 sell_target_pct 를 사용하나,
         # 두 값의 source 는 동일(final_decisions[].position_pct)하여 일관성 보장됨.
+        #
+        # SWAP 처리: _compute_sell_proceeds 는 _normalize_swap_decisions 가 SWAP 을
+        # EXIT+ADD 로 변환한 뒤(final_decisions_pre_clip) 호출되므로 SWAP 은 도달하지
+        # 않는다. position_pct=None 명시로 dead 분기 제거.
         sell_target_pct = d.get("position_pct") if dtype == "REDUCE" else None
-        position_pct = d.get("position_pct") if dtype == "SWAP" else None
         amount = compute_sell_amount(
             decision_type=dtype,
             sell_target_pct=sell_target_pct,
-            position_pct=position_pct,
+            position_pct=None,
             current_pct=current_pct,
             total_asset=total_asset,
         )
@@ -543,7 +597,10 @@ class RiskAgent(AnalystAgent):
                 keywords.add(h.get("stock_name", ""))
             for code, info in sector_etf_data.items():
                 name = info.get("name", "")
-                if name and any(name in kw for kw in keywords):
+                # 섹터 이름이 키워드(테마명/종목명/reason) 안에 포함되는지 검사.
+                # 이전 `name in kw` 는 "섹터명 안에 키워드가 포함" 인데, 일반적으로
+                # 섹터명("반도체")이 키워드("AI 반도체 테마") 안에 포함되어야 매칭됨.
+                if name and any(kw and kw in name for kw in keywords):
                     relevant_codes.add(code)
             # 상위 3개 (시장 전체 맥락용)
             top3 = sorted(
@@ -697,12 +754,23 @@ class RiskAgent(AnalystAgent):
         # bypass / lower_no_buy 경로는 신뢰할 수 있는 기준점이 아니고,
         # approved=False 는 비정상 결정이므로 저장하지 않는다.
         # (저장 시 다음날 [0%, 10%] 제약이 고착되어 매수가 사실상 봉쇄됨)
+        #
+        # upper_pass_through: 현금 과다(projected > hi)라 매수 다 해도 hi 이하로
+        # 못 내려가는 경우. adjusted = hi(상한값) 으로 클램프되어 있는데, 이를
+        # 그대로 앵커에 저장하면 실제 예상보다 낮은 값이 기록 → 다음날 매수 범위가
+        # 부당하게 축소되어 누적 드리프트 발생. 따라서 실제 예상 현금
+        # (original_projected_cash_pct) 을 그대로 저장해 정확도 유지.
         skip_reasons = ("bypass", "lower_no_buy")
         if approved and total_asset > 0 and clip_info["reason"] not in skip_reasons:
+            anchor_value = (
+                clip_info["original_projected_cash_pct"]
+                if clip_info["reason"] == "upper_pass_through"
+                else clip_info["adjusted_projected_cash_pct"]
+            )
             try:
                 self._db.save_target_cash_anchor(
                     date=today,
-                    target_cash_pct=clip_info["adjusted_projected_cash_pct"],
+                    target_cash_pct=anchor_value,
                     market_regime=market_regime,
                 )
             except Exception as e:

@@ -237,6 +237,26 @@ class TradingAgent(BaseAgent):
             return []
 
         logger.info("[동시호가] %d종목 지정가 주문 접수 시작", len(premarket_items))
+
+        # 주문 직전 KIS 잔고 한 번 조회 — pre_order_qty 기록용 (BUY 체결 판정 정확화).
+        # 종목별 매수 전 보유량을 기록해 두면 체결 확인 시 "잔고 - pre_order_qty >= qty"
+        # 비교로 "이미 보유 중인 종목의 미체결" 을 체결로 잘못 판정하는 버그를 차단한다.
+        pre_holdings_map: dict[str, int] = {}
+        if self._kis is not None:
+            try:
+                pre_balance = self._kis.get_balance()
+                if "error" not in pre_balance:
+                    pre_holdings_map = {
+                        h["stock_code"]: int(h.get("quantity", 0) or 0)
+                        for h in pre_balance.get("holdings", [])
+                    }
+            except Exception as e:
+                logger.warning(
+                    "[동시호가] 사전 잔고 조회 실패 (%s) — pre_order_qty 0 으로 진행 "
+                    "(이미 보유 종목 BUY 체결 판정이 부정확할 수 있음)",
+                    e,
+                )
+
         executions = []
         pending_orders = []
 
@@ -290,6 +310,17 @@ class TradingAgent(BaseAgent):
                 action, stock_name, qty, f"{order_price:,}",
             )
 
+            # BUY 만 pre_order_qty 기록 (SELL 은 체결 판정 로직 자체가 다름)
+            pre_order_qty = pre_holdings_map.get(stock_code, 0) if action == "BUY" else 0
+            if action == "BUY":
+                try:
+                    self._db.set_pre_order_qty(today, stock_code, pre_order_qty)
+                except Exception as e:
+                    logger.warning(
+                        "[동시호가] %s pre_order_qty(%d) 기록 실패: %s",
+                        stock_name, pre_order_qty, e,
+                    )
+
             if self._kis is None:
                 order_result = {"success": False, "error": "KIS API 미초기화"}
             elif action == "BUY":
@@ -331,6 +362,7 @@ class TradingAgent(BaseAgent):
                     "quantity": qty,
                     "entry_price": entry_price,
                     "order_price": order_price,
+                    "pre_order_qty": pre_order_qty,  # BUY 체결 판정용 (이미 보유량 차감)
                 })
 
         # 주문번호를 DB에 저장 → check_premarket_fills()에서 사용
@@ -512,12 +544,19 @@ class TradingAgent(BaseAgent):
 
             if action == "BUY":
                 holding = holdings_map.get(stock_code)
-                if holding and holding.get("quantity", 0) >= qty:
-                    # 잔고에 주문 수량 이상 있음 → 체결됨
+                holding_qty = int(holding.get("quantity", 0) or 0) if holding else 0
+                # 매수 전 보유량 (execute_premarket_orders 가 주문 직전 기록).
+                # 누락(레거시 주문/조회 실패) 시 0 으로 fallback 하면 기존(잘못된) 판정과
+                # 동일해지므로, 보수적으로 "잔고 >= 주문량" 만 으로는 체결 단정 금지.
+                pre_order_qty = int(pending.get("pre_order_qty", 0) or 0)
+                gained = holding_qty - pre_order_qty
+                # 매수 전 보유량 + 주문량 ≤ 현재 잔고 인 경우만 체결 판정.
+                # 부분 체결(gained < qty)은 미체결로 보수 판정 → 다음 사이클 재시도.
+                if gained >= qty:
                     filled_price = holding.get("avg_price") or order_price
                     logger.info(
-                        "[동시호가 체결확인] %s 전량 체결(잔고 확인): %d주 @ %s원",
-                        stock_name, qty, f"{int(filled_price):,}",
+                        "[동시호가 체결확인] %s 전량 체결(잔고 증가 %d → 주문 %d): @ %s원",
+                        stock_name, gained, qty, f"{int(filled_price):,}",
                     )
                     with self._db.transaction():
                         self._update_portfolio_after_buy(
@@ -529,10 +568,11 @@ class TradingAgent(BaseAgent):
                         self._db.update_trade_execution_status(stock_code, today, "EXECUTED")
                     results.append({"stock_code": stock_code, "status": "FILLED", "filled_qty": qty})
                 else:
-                    # 잔고에 없음 → 미체결
+                    # 잔고 증가가 주문량 미만 → 미체결 또는 부분 체결 (보수적으로 미체결)
                     logger.info(
-                        "[동시호가 체결확인] %s 미체결(잔고 확인) → 장중 진입 대기로 전환",
-                        stock_name,
+                        "[동시호가 체결확인] %s 미체결(잔고 증가 %d < 주문 %d, "
+                        "보유 %d - 주문전 %d) → 장중 진입 대기",
+                        stock_name, gained, qty, holding_qty, pre_order_qty,
                     )
                     self._db.update_trade_execution_status(stock_code, today, "CANCELLED")
                     self._recalculate_entry_band(today, stock_code, stock_name)
@@ -749,8 +789,12 @@ class TradingAgent(BaseAgent):
 
         BUY 조건:
         - cancel_below 이하 → CANCEL
-        - entry_price 이하 & chase_limit 이상 → ENTER
+        - cancel_below 초과 & chase_limit 이하 → ENTER
         - chase_limit 초과 → SKIP (너무 올랐음)
+
+        주의: entry_price 는 _recalculate_entry_band 에서 current_price 로
+        재설정되는 "밴드 중심 앵커" 이므로 진입 조건 비교에는 사용하지 않는다.
+        실제 허용 밴드는 cancel_below ~ chase_limit.
         """
         action = item.get("action", "")
         entry_price = item.get("entry_price", 0)
@@ -908,7 +952,10 @@ class TradingAgent(BaseAgent):
             (h for h in portfolio if h["stock_code"] == stock_code), None,
         )
         if not holding:
-            logger.warning("[수량계산] %s 보유 내역 없음 — 매도 불가", stock_name)
+            logger.warning(
+                "[수량계산] %s 보유 내역 없음 — 매도 불가 + EXPIRED", stock_name,
+            )
+            self._expire_sell_pending(stock_code, stock_name, "보유 없음")
             return 0
 
         holding_qty = holding["quantity"]
@@ -916,9 +963,10 @@ class TradingAgent(BaseAgent):
 
         if sell_type is None:
             logger.warning(
-                "[수량계산] %s SELL 인데 type 누락 (legacy 의심) — 매도 차단",
+                "[수량계산] %s SELL 인데 type 누락 (legacy 의심) — 매도 차단 + EXPIRED",
                 stock_name,
             )
+            self._expire_sell_pending(stock_code, stock_name, "type 누락")
             return 0
 
         if sell_type == "EXIT":
@@ -937,9 +985,17 @@ class TradingAgent(BaseAgent):
                 return 0
 
             summary = daily_summary if daily_summary is not None else self._db.get_daily_summary()
-            total_asset = (summary or {}).get("total_asset", 30_000_000)
-            if total_asset <= 0:
+            # total_asset <= 0 → REDUCE 차단: 자산 정보 없이 매도 수량 계산은 부정확하므로
+            # 안전하게 skip. 다음 사이클(1분 후)에 daily_summary 가 들어오면 자연 재시도됨.
+            # (BUY 분기와 동일한 패턴 — fallback 30M 은 의도된 차단을 우회시키므로 제거)
+            raw_total = summary.get("total_asset", 0) if summary else 0
+            if raw_total <= 0:
+                logger.warning(
+                    "[수량계산] %s total_asset 무효(%s) — REDUCE 차단, 다음 사이클 재시도",
+                    stock_name, raw_total,
+                )
                 return 0
+            total_asset = raw_total
             current_pct = (current_price * holding_qty) / total_asset
 
             amount = compute_sell_amount(
@@ -1003,12 +1059,28 @@ class TradingAgent(BaseAgent):
 
             return sell_qty
 
-        # 알 수 없는 type
+        # 알 수 없는 type — EXPIRED 마킹으로 매 사이클 PENDING 무한 재시도 방지
         logger.warning(
-            "[수량계산] %s SELL 의 알 수 없는 type=%r — 매도 차단",
+            "[수량계산] %s SELL 의 알 수 없는 type=%r — 매도 차단 + EXPIRED",
             stock_name, sell_type,
         )
+        self._expire_sell_pending(stock_code, stock_name, f"unknown type={sell_type!r}")
         return 0
+
+    def _expire_sell_pending(self, stock_code: str, stock_name: str, reason: str) -> None:
+        """SELL 항목 EXPIRED 마킹 (PENDING 무한 재시도 차단).
+
+        _calc_sell_quantity 가 0 을 반환하는 영구 상태(보유 없음, type 누락,
+        unknown type 등) 시 호출. REDUCE amount≤0 분기와 동형 패턴.
+        """
+        today = datetime.now().strftime("%Y-%m-%d")
+        try:
+            self._db.update_watchlist_status(today, stock_code, "EXPIRED")
+        except Exception as e:
+            logger.warning(
+                "[수량계산] %s EXPIRED 처리 실패 (%s): %s",
+                stock_name, reason, e,
+            )
 
     def execute_sell(self, trade: dict, phase: str = "") -> dict:
         """매도 주문 실행 + 포트폴리오 갱신 (외부 호출용)
