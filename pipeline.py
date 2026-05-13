@@ -28,6 +28,7 @@ from agents.analysts.theme_discoverer import ThemeDiscovererAgent
 from agents.analysts.theme_portfolio_manager import ThemePortfolioManager
 from agents.base import AgentResult
 from agents.executors.morning_report import MorningReportAgent
+from config.mode_params import get_param
 from config.settings import AppConfig
 from core.audit_logger import AuditLogger
 from core.checkpoint import CheckpointManager
@@ -307,7 +308,7 @@ class TradingPipeline:
                 "latest_price": latest,
             }
 
-        with ThreadPoolExecutor(max_workers=3) as executor:
+        with ThreadPoolExecutor(max_workers=get_param("max_workers_pipeline")) as executor:
             futures = {
                 executor.submit(_fetch_sector, code, name): (code, name)
                 for code, name in SECTOR_ETFS.items()
@@ -558,7 +559,7 @@ class TradingPipeline:
                 logger.warning("[정량 검증] %s 데이터 수집 실패: %s", candidate["name"], e)
             return code, None
 
-        with ThreadPoolExecutor(max_workers=3) as executor:
+        with ThreadPoolExecutor(max_workers=get_param("max_workers_pipeline")) as executor:
             futures = {executor.submit(_fetch_one, c): c for c in all_candidates}
             for future in as_completed(futures):
                 try:

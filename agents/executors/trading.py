@@ -5,6 +5,7 @@ import time
 from datetime import datetime
 
 from agents.base import AgentResult, BaseAgent
+from config.mode_params import get_param
 from core.claude_client import ClaudeClient
 from core.database import Database
 from core.risk_guard import RiskGuard
@@ -272,7 +273,7 @@ class TradingAgent(BaseAgent):
 
             # 예상체결가 조회 → 주문 가격 보정 (매수만, 매도는 즉시 실행 원칙)
             order_price = entry_price
-            premarket_gap_limit = self._risk_guard._config.max_price_gap_pct  # 동시호가도 동일 갭 허용
+            premarket_gap_limit = get_param("max_price_gap_pct")  # 동시호가도 동일 갭 허용
             if self._kis and action == "BUY":
                 expected = self._kis.get_expected_price(stock_code)
                 exp_price = expected.get("expected_price", 0)
@@ -1139,7 +1140,7 @@ class TradingAgent(BaseAgent):
             return {"passed": False, "reason": f"조회 오류: {e}"}
 
         gap_pct = (current_price - target_price) / target_price
-        max_gap = self._risk_guard._config.max_price_gap_pct
+        max_gap = get_param("max_price_gap_pct")
 
         logger.info(
             "[매매] 가격 검증 %s: 목표 %s원 → 현재 %s원 (갭 %+.1f%%, 허용 ±%.0f%%)",
