@@ -73,8 +73,23 @@ class KISApiService:
 
     @classmethod
     def get_instance(cls) -> "KISApiService":
-        """싱글턴 인스턴스 반환 (스레드 안전)"""
+        """싱글턴 인스턴스 반환 (스레드 안전).
+
+        싱글턴이 이미 생성된 후 환경변수 KIS_MODE 가 변경되어도 인스턴스 모드는
+        고정된다. 재시작 없이 모드 전환은 지원하지 않으므로, 모드 불일치 감지 시
+        장중 장애를 유발하지 않도록 logger.error 로 경고만 남기고 기존 인스턴스를
+        반환한다. 운영 규칙: 모드 전환 시 반드시 프로세스 재시작.
+        """
         if cls._instance is not None:
+            current_mode = os.getenv("KIS_MODE", "demo").strip().lower()
+            if current_mode not in ("demo", "live"):
+                current_mode = "demo"
+            if cls._instance._mode != current_mode:
+                logger.error(
+                    "[KIS] 싱글턴 모드 불일치 — 캐시=%s, 현재 KIS_MODE=%s. "
+                    "재시작 없이 모드 전환은 지원하지 않습니다 (기존 인스턴스 유지).",
+                    cls._instance._mode, current_mode,
+                )
             return cls._instance
 
         with cls._instance_lock:
@@ -1250,8 +1265,14 @@ class KISApiService:
                 })
 
             return orders
-        except Exception as e:
-            logger.error("[KIS] 미체결 조회 오류: %s", e)
+        except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as e:
+            # 네트워크/HTTP/JSON 파싱 오류는 호출자에 빈 리스트(보수 진행).
+            # RuntimeError(rt_cd != "0" — 모의투자 미지원 등) 는 catch 하지 않고
+            # 호출자(trading.py:check_premarket_fills) 의 except 가 받아 잔고 폴백
+            # 경로(use_balance_fallback=True) 를 활성화하도록 의도적으로 전파.
+            # (이전: except Exception 이 RuntimeError 까지 잡아 빈 리스트로 변환 →
+            #  잔고 폴백이 영원히 트리거되지 않던 에러 은닉 버그)
+            logger.error("[KIS] 미체결 조회 네트워크/파싱 오류: %s", e)
             return []
 
     @retry_on_network_error(max_retries=1, base_delay=2.0)

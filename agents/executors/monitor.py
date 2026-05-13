@@ -611,11 +611,14 @@ class MonitorAgent(BaseAgent):
         else:
             self._reconcile_via_balance()
 
-    def _reconcile_via_balance(self) -> None:
+    def _reconcile_via_balance(self, only_codes: list[str] | None = None) -> None:
         """잔고 비교 방식 — 모의 모드 / 체결 내역 API 미가용 시.
 
         판정식: current_qty <= pre_sell_qty - ordered_qty 면 전량 체결.
         부분 체결은 미체결로 보수 판정 (다음 사이클 재확인).
+
+        only_codes 지정 시 해당 종목만 처리 (CCLD 폴백 경로용 — order_no 누락 항목만
+        제한적으로 잔고 비교, CCLD 에서 미체결로 판정된 종목은 다음 사이클 재시도).
         """
         try:
             balance = self._kis.get_balance()
@@ -630,7 +633,10 @@ class MonitorAgent(BaseAgent):
             for h in balance.get("holdings", [])
         }
         cleared: list[str] = []
+        only_set = set(only_codes) if only_codes is not None else None
         for stock_code, info in list(self._pending_sells.items()):
+            if only_set is not None and stock_code not in only_set:
+                continue
             current_qty = holdings_map.get(stock_code, 0)
             pre_sell_qty = info["pre_sell_qty"]
             ordered_qty = info["ordered_qty"]
@@ -744,13 +750,16 @@ class MonitorAgent(BaseAgent):
             # 매도 신호가 발생하면 cooldown 만료 후 _execute_sell 재호출됨.
             self._sell_cooldowns[code] = FAST_RETRY_COOLDOWN
 
-        # order_no 누락 항목 — 잔고 비교 안전망 (실전 모드라도 fallback)
+        # order_no 누락 항목 — 잔고 비교 안전망 (실전 모드라도 fallback).
+        # 반드시 fallback_codes 만 잔고 비교 — _pending_sells 전체로 호출하면
+        # 같은 사이클에 CCLD 에서 미체결 판정된 종목도 잔고 비교로 재판정되어
+        # 외부 수동 매매로 잔고가 흔들렸을 때 오판할 수 있음.
         if fallback_codes:
             logger.info(
                 "[매도 정산][CCLD] order_no 누락 %d건 — 잔고 비교 폴백",
                 len(fallback_codes),
             )
-            self._reconcile_via_balance()
+            self._reconcile_via_balance(only_codes=fallback_codes)
 
     def _execute_sell(self, holding: dict, alert: dict) -> dict:
         """알림 트리거 시 즉시 매도"""

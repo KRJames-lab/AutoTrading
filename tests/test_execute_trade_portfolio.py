@@ -303,3 +303,105 @@ class TestCheckPriceGapByMode:
             agent, "005930", "테스트", "SELL", 10_000,
         )
         assert result["passed"]
+
+
+class TestPremarketFillsViaBalance:
+    """잔고 폴백 모드 동시호가 체결 판정 회귀 — B3 pre_order_qty + 5/13 SELL 오판 수정."""
+
+    def _make_pending(self, action="BUY", qty=10, pre_order_qty=0, code="005930"):
+        return {
+            "stock_code": code,
+            "stock_name": "삼성전자",
+            "action": action,
+            "order_no": "ORD-1",
+            "quantity": qty,
+            "entry_price": 50_000,
+            "order_price": 50_000,
+            "pre_order_qty": pre_order_qty,
+        }
+
+    def _setup(self, agent, holdings):
+        agent._kis.get_balance.return_value = {"holdings": holdings}
+        agent._db.update_trade_execution_status = MagicMock()
+        agent._db.update_watchlist_status = MagicMock()
+        agent._db.save_agent_report = MagicMock()
+        agent._db.set_state = MagicMock()
+        agent._update_portfolio_after_buy = MagicMock()
+        agent._update_portfolio_after_sell = MagicMock()
+        agent._recalculate_entry_band = MagicMock()
+
+    def test_buy_full_fill_no_prior_holding(self):
+        """pre_order_qty=0, holding=10, qty=10 → gained=10 ≥ qty → FILLED."""
+        from agents.executors.trading import TradingAgent
+        agent = _make_agent()
+        self._setup(agent, [{"stock_code": "005930", "quantity": 10, "avg_price": 50_000}])
+        pending = [self._make_pending(action="BUY", qty=10, pre_order_qty=0)]
+        results = TradingAgent._check_premarket_fills_via_balance(agent, pending, "2026-05-13")
+        assert results[0]["status"] == "FILLED"
+        agent._update_portfolio_after_buy.assert_called_once()
+
+    def test_buy_unfilled_with_preexisting_holding(self):
+        """이미 5주 보유 + 10주 추가 매수 주문, 잔고 10주 → gained=5 < qty → UNFILLED (B3 핵심)."""
+        from agents.executors.trading import TradingAgent
+        agent = _make_agent()
+        self._setup(agent, [{"stock_code": "005930", "quantity": 10, "avg_price": 50_000}])
+        pending = [self._make_pending(action="BUY", qty=10, pre_order_qty=5)]
+        results = TradingAgent._check_premarket_fills_via_balance(agent, pending, "2026-05-13")
+        assert results[0]["status"] == "UNFILLED_CANCELLED"
+        agent._update_portfolio_after_buy.assert_not_called()
+
+    def test_buy_full_fill_with_preexisting_holding(self):
+        """5주 보유 + 10주 매수 주문, 잔고 15주 → gained=10 ≥ qty → FILLED."""
+        from agents.executors.trading import TradingAgent
+        agent = _make_agent()
+        self._setup(agent, [{"stock_code": "005930", "quantity": 15, "avg_price": 50_000}])
+        pending = [self._make_pending(action="BUY", qty=10, pre_order_qty=5)]
+        results = TradingAgent._check_premarket_fills_via_balance(agent, pending, "2026-05-13")
+        assert results[0]["status"] == "FILLED"
+
+    def test_sell_full_fill_clears_position(self):
+        """pre_sell_qty=10, remaining=0, qty=10 → sold=10 ≥ qty → FILLED."""
+        from agents.executors.trading import TradingAgent
+        agent = _make_agent()
+        self._setup(agent, [])  # 전량 매도 완료
+        pending = [self._make_pending(action="SELL", qty=10, pre_order_qty=10)]
+        results = TradingAgent._check_premarket_fills_via_balance(agent, pending, "2026-05-13")
+        assert results[0]["status"] == "FILLED"
+        agent._update_portfolio_after_sell.assert_called_once()
+
+    def test_sell_partial_fill_not_marked_filled_critical_bug_guard(self):
+        """pre_sell_qty=10, remaining=5, qty=10 → sold=5 < qty → UNFILLED (자금 손실 차단).
+
+        5/13 이전 코드는 remaining_qty(5) < qty(10) 만으로 전량 체결 오판해
+        portfolio 10주 차감 → 5주 실종 (CRITICAL 버그). 이 테스트는 회귀 방어.
+        """
+        from agents.executors.trading import TradingAgent
+        agent = _make_agent()
+        self._setup(agent, [{"stock_code": "005930", "quantity": 5}])
+        pending = [self._make_pending(action="SELL", qty=10, pre_order_qty=10)]
+        results = TradingAgent._check_premarket_fills_via_balance(agent, pending, "2026-05-13")
+        assert results[0]["status"] == "UNFILLED_CANCELLED", (
+            "부분 체결을 전량 체결로 오판하면 portfolio 잔량 실종 → 자금 손실"
+        )
+        agent._update_portfolio_after_sell.assert_not_called()
+
+    def test_sell_zero_fill_remains_unfilled(self):
+        """pre_sell_qty=10, remaining=10, qty=10 → sold=0 < qty → UNFILLED."""
+        from agents.executors.trading import TradingAgent
+        agent = _make_agent()
+        self._setup(agent, [{"stock_code": "005930", "quantity": 10}])
+        pending = [self._make_pending(action="SELL", qty=10, pre_order_qty=10)]
+        results = TradingAgent._check_premarket_fills_via_balance(agent, pending, "2026-05-13")
+        assert results[0]["status"] == "UNFILLED_CANCELLED"
+
+    def test_sell_pre_order_qty_missing_is_conservative_unfilled(self):
+        """pre_sell_qty=0 (레거시/누락) → 보수적으로 미체결 판정 — 다음 사이클에서 정확 처리."""
+        from agents.executors.trading import TradingAgent
+        agent = _make_agent()
+        self._setup(agent, [{"stock_code": "005930", "quantity": 0}])
+        pending = [self._make_pending(action="SELL", qty=10, pre_order_qty=0)]
+        results = TradingAgent._check_premarket_fills_via_balance(agent, pending, "2026-05-13")
+        assert results[0]["status"] == "UNFILLED_CANCELLED", (
+            "pre_sell_qty 누락 시 잔고만으로는 부분/전량 구분 불가 → 보수 미체결"
+        )
+        agent._update_portfolio_after_sell.assert_not_called()

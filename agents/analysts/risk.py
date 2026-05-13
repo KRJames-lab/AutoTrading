@@ -17,6 +17,7 @@
 """
 import json
 import logging
+import re
 from datetime import datetime
 
 from agents.base import AgentResult, AnalystAgent
@@ -191,8 +192,11 @@ def _build_final_decisions(
         if dtype == "ADD" and isinstance(position_pct, (int, float)) \
                 and not isinstance(position_pct, bool):
             reason = d.get("reason", "") or ""
-            is_pyramiding = (
-                isinstance(reason, str) and reason.startswith("PYRAMIDING:")
+            # `PYRAMIDING:` 뒤에 공백이 있는 경우만 인정 (매니저 컨벤션과 정확히 일치).
+            # 공백 누락(`PYRAMIDING:확신도`) 케이스를 가짜 피라미딩으로 통과시키면
+            # 신규 ADD 가 22% 캡을 우회하므로 정규식으로 엄격 매칭.
+            is_pyramiding = isinstance(reason, str) and bool(
+                re.match(r"^PYRAMIDING:\s", reason)
             )
             if not is_pyramiding and position_pct > 0.22:
                 logger.warning(

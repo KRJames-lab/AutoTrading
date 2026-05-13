@@ -311,16 +311,18 @@ class TradingAgent(BaseAgent):
                 action, stock_name, qty, f"{order_price:,}",
             )
 
-            # BUY 만 pre_order_qty 기록 (SELL 은 체결 판정 로직 자체가 다름)
-            pre_order_qty = pre_holdings_map.get(stock_code, 0) if action == "BUY" else 0
-            if action == "BUY":
-                try:
-                    self._db.set_pre_order_qty(today, stock_code, pre_order_qty)
-                except Exception as e:
-                    logger.warning(
-                        "[동시호가] %s pre_order_qty(%d) 기록 실패: %s",
-                        stock_name, pre_order_qty, e,
-                    )
+            # 매수/매도 모두 pre_order_qty 기록 — 체결 판정에 매수전/매도전 보유량 차감 필요.
+            # SELL 도 잔고 폴백 모드(_check_premarket_fills_via_balance) 의 부분/전량
+            # 정확 판정에 pre_sell_qty 가 필요하다. 미기록 시 보수적으로 미체결로 떨어진다
+            # (5/13 SELL 동시호가 부분 체결 오판 버그 수정).
+            pre_order_qty = pre_holdings_map.get(stock_code, 0)
+            try:
+                self._db.set_pre_order_qty(today, stock_code, pre_order_qty)
+            except Exception as e:
+                logger.warning(
+                    "[동시호가] %s pre_order_qty(%d) 기록 실패: %s",
+                    stock_name, pre_order_qty, e,
+                )
 
             if self._kis is None:
                 order_result = {"success": False, "error": "KIS API 미초기화"}
@@ -581,12 +583,19 @@ class TradingAgent(BaseAgent):
 
             elif action == "SELL":
                 holding = holdings_map.get(stock_code)
-                remaining_qty = holding.get("quantity", 0) if holding else 0
-                if remaining_qty < qty:
-                    # 잔고 수량이 주문 수량보다 적음 → 체결됨
+                remaining_qty = int(holding.get("quantity", 0) or 0) if holding else 0
+                # 매도 전 보유량 (execute_premarket_orders 가 주문 직전 기록).
+                # 누락 시 보수적으로 미체결 판정 — 잔고만으로 부분/전량 구분이 불가능하기 때문.
+                # (이전: remaining_qty < qty 만으로 판정 → pre_sell_qty=qty 시나리오에서
+                #  부분 체결이 전량 체결로 오판되어 portfolio 잔고가 실종되던 CRITICAL 버그)
+                pre_sell_qty = int(pending.get("pre_order_qty", 0) or 0)
+                sold = pre_sell_qty - remaining_qty if pre_sell_qty else 0
+                # 매도전 - 현재 ≥ 주문량 인 경우만 전량 체결 판정 (monitor._reconcile_via_balance 와 동형).
+                # 부분 체결(0 < sold < qty)은 미체결로 보수 판정 → 다음 사이클 재시도.
+                if pre_sell_qty and sold >= qty:
                     logger.info(
-                        "[동시호가 체결확인] %s 매도 체결(잔고 확인): %d주",
-                        stock_name, qty,
+                        "[동시호가 체결확인] %s 매도 전량 체결(잔고 감소 %d ≥ 주문 %d): %d주",
+                        stock_name, sold, qty, qty,
                     )
                     with self._db.transaction():
                         self._update_portfolio_after_sell({"stock_code": stock_code, "quantity": qty})
@@ -595,8 +604,9 @@ class TradingAgent(BaseAgent):
                     results.append({"stock_code": stock_code, "status": "FILLED", "filled_qty": qty})
                 else:
                     logger.info(
-                        "[동시호가 체결확인] %s 매도 미체결(잔고 확인) → 장중 진입 대기",
-                        stock_name,
+                        "[동시호가 체결확인] %s 매도 미체결(잔고 감소 %d < 주문 %d, "
+                        "보유 %d - 주문전 %d) → 장중 진입 대기",
+                        stock_name, sold, qty, remaining_qty, pre_sell_qty,
                     )
                     self._db.update_trade_execution_status(stock_code, today, "CANCELLED")
                     self._recalculate_entry_band(today, stock_code, stock_name)
@@ -843,7 +853,9 @@ class TradingAgent(BaseAgent):
         """
         action = item.get("action", "")
         if action == "SELL":
-            return self._calc_sell_quantity(item, daily_summary=daily_summary)
+            return self._calc_sell_quantity(
+                item, portfolio=portfolio, daily_summary=daily_summary,
+            )
 
         stock_code = item.get("stock_code", "")
         target_pct = item.get("position_pct", self._DEFAULT_POSITION_PCT)
@@ -925,7 +937,12 @@ class TradingAgent(BaseAgent):
 
         return target_qty
 
-    def _calc_sell_quantity(self, item: dict, daily_summary: dict | None = None) -> int:
+    def _calc_sell_quantity(
+        self,
+        item: dict,
+        portfolio: list[dict] | None = None,
+        daily_summary: dict | None = None,
+    ) -> int:
         """SELL 분기 — type 별 부분/전량 매도 수량 결정.
 
         - type=EXIT: 보유 전량
@@ -936,6 +953,8 @@ class TradingAgent(BaseAgent):
         - type=NULL/기타: 매도 차단 + WARNING (legacy 잔류 보호)
 
         Args:
+            portfolio: 호출 측에서 사전 조회한 포트폴리오 리스트. None 이면 DB 조회.
+                루프 내 SELL 종목별 반복 호출 시 사이클당 1회만 조회하도록 캐싱 지원.
             daily_summary: 호출 측에서 사전 조회한 일일 요약 dict. None 이면 DB 조회.
         """
         from core.sell_calculator import compute_sell_amount
@@ -943,11 +962,12 @@ class TradingAgent(BaseAgent):
         stock_code = item.get("stock_code", "")
         stock_name = item.get("stock_name", stock_code)
 
-        try:
-            portfolio = self._db.get_portfolio()
-        except Exception as e:
-            logger.error("[수량계산] %s 보유 조회 실패: %s", stock_name, e)
-            return 0
+        if portfolio is None:
+            try:
+                portfolio = self._db.get_portfolio()
+            except Exception as e:
+                logger.error("[수량계산] %s 보유 조회 실패: %s", stock_name, e)
+                return 0
 
         holding = next(
             (h for h in portfolio if h["stock_code"] == stock_code), None,

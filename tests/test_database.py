@@ -211,6 +211,30 @@ class TestDatabaseWatchlist(unittest.TestCase):
         self.assertNotIn("005930", codes, "기존 항목이 삭제되어야 함")
         self.assertIn("000660", codes, "새 항목이 추가되어야 함")
 
+    def test_save_watchlist_dedup_same_code_keeps_last(self):
+        """B2 dedup 회귀 — 같은 (date, stock_code) 두 번 들어와도 UNIQUE 침묵 롤백 없이 마지막 항목 유지.
+
+        과거 사고 패턴(메모리 #17): UNIQUE(date, stock_code) 위반 시 트랜잭션 전체
+        롤백 → save_watchlist 의 모든 종목 저장이 통째로 사라지던 침묵 실패.
+        진입점 dedup 안전망이 동작하면 같은 코드 두 건이 들어와도 마지막 한 건만
+        성공적으로 저장되어야 한다.
+        """
+        item_a = self._make_watchlist_item("005930")
+        item_a_modified = self._make_watchlist_item("005930")
+        item_a_modified["position_pct"] = 0.25
+        item_b = self._make_watchlist_item("000660", "하이닉스")
+        self.db.save_watchlist([item_a, item_a_modified, item_b])
+        active = self.db.get_active_watchlist(self.today)
+        codes = {item["stock_code"] for item in active}
+        self.assertIn("005930", codes, "dedup 후 005930 은 유지되어야 함")
+        self.assertIn("000660", codes, "다른 종목도 함께 저장되어야 함 (롤백 발생 시 사라짐)")
+        same_code = [item for item in active if item["stock_code"] == "005930"]
+        self.assertEqual(len(same_code), 1, "중복 코드는 단일 행으로 정리되어야 함")
+        self.assertAlmostEqual(
+            same_code[0]["position_pct"], 0.25, places=4,
+            msg="dedup 정책: 마지막 항목의 값(0.25)이 유지되어야 함",
+        )
+
     def test_update_watchlist_status(self):
         """워치리스트 상태 업데이트가 올바르게 반영되어야 함"""
         self.db.save_watchlist([self._make_watchlist_item()])

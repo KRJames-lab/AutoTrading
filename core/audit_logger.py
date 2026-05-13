@@ -5,6 +5,7 @@
 """
 import json
 import logging
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -12,6 +13,18 @@ from datetime import datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# KIS 계좌번호 패턴 (8자리-2자리). audit_log 본문에 평문 저장 시 로컬 공격자에게
+# 노출될 수 있어 저장 전 마스킹. API key/secret 는 프롬프트에 들어갈 일이 없어
+# 별도 마스킹 패턴 도입은 보류 (정상 토큰/식별자 오인 마스킹 위험).
+_ACCOUNT_NO_PATTERN = re.compile(r"\b\d{8}-\d{2}\b")
+
+
+def _mask_pii(text: str) -> str:
+    """audit_log 저장 전 PII 마스킹. 현재는 KIS 계좌번호만 대상."""
+    if not text:
+        return text
+    return _ACCOUNT_NO_PATTERN.sub("********-**", text)
 
 
 class AuditLogger:
@@ -86,7 +99,7 @@ class AuditLogger:
         error: str = "",
         metadata: dict | None = None,
     ) -> int:
-        """LLM 호출 기록"""
+        """LLM 호출 기록 (PII 마스킹 적용)."""
         with self._connect() as conn:
             cursor = conn.execute(
                 """INSERT INTO audit_log
@@ -97,9 +110,9 @@ class AuditLogger:
                     datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     agent_name,
                     model,
-                    system_prompt,
-                    user_prompt[:10000],  # 프롬프트 길이 제한
-                    response[:10000],
+                    _mask_pii(system_prompt),
+                    _mask_pii(user_prompt[:10000]),  # 프롬프트 길이 제한 + 마스킹
+                    _mask_pii(response[:10000]),
                     1 if success else 0,
                     duration_ms,
                     error,
