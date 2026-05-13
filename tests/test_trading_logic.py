@@ -271,39 +271,54 @@ class TestCalcQuantityReduce:
 
 
 class TestPremarketGapLimit:
-    """동시호가 갭 허용 범위 검증 (max_price_gap_pct=5%)."""
+    """동시호가 갭 허용 범위 검증 — get_param 경로 (KIS_MODE 별 분기)."""
 
-    def test_gap_within_limit_allows_order(self):
-        """예상체결가 갭이 허용 범위(5%) 이내면 주문이 SKIPPED 없이 진행."""
-        from config.settings import RiskConfig
-        risk_config = RiskConfig()
-        assert risk_config.max_price_gap_pct == 0.05
+    def test_gap_within_limit_allows_order_demo(self, monkeypatch):
+        """demo(5%): +4% 갭은 허용 → 주문 진행."""
+        monkeypatch.setenv("KIS_MODE", "demo")
+        from config.mode_params import get_param
+        max_gap = get_param("max_price_gap_pct")
+        assert max_gap == 0.05
 
         entry_price = 10_000
-        exp_price = 10_400  # +4% → 허용
+        exp_price = 10_400  # +4%
         gap_pct = (exp_price - entry_price) / entry_price
-        assert abs(gap_pct) <= risk_config.max_price_gap_pct
+        assert abs(gap_pct) <= max_gap
 
-    def test_gap_exceeds_limit_skips_order(self):
-        """예상체결가 갭이 5% 초과면 주문 건너뜀 조건이 참."""
-        from config.settings import RiskConfig
-        risk_config = RiskConfig()
+    def test_gap_exceeds_limit_skips_order_demo(self, monkeypatch):
+        """demo(5%): +6% 갭은 초과 → 주문 건너뜀 조건 참."""
+        monkeypatch.setenv("KIS_MODE", "demo")
+        from config.mode_params import get_param
+        max_gap = get_param("max_price_gap_pct")
 
         entry_price = 10_000
-        exp_price = 10_600  # +6% → 초과
+        exp_price = 10_600  # +6%
         gap_pct = (exp_price - entry_price) / entry_price
-        assert abs(gap_pct) > risk_config.max_price_gap_pct
+        assert abs(gap_pct) > max_gap
 
-    def test_gap_exactly_at_limit(self):
-        """예상체결가 갭이 정확히 5%면 허용 범위 이내(초과 아님)."""
-        from config.settings import RiskConfig
-        risk_config = RiskConfig()
+    def test_gap_exactly_at_limit_demo(self, monkeypatch):
+        """demo(5%): 정확히 5%면 경계값 → 초과 아님(허용)."""
+        monkeypatch.setenv("KIS_MODE", "demo")
+        from config.mode_params import get_param
+        max_gap = get_param("max_price_gap_pct")
 
         entry_price = 10_000
-        exp_price = 10_500  # +5.0% → 경계값
+        exp_price = 10_500  # +5.0%
         gap_pct = (exp_price - entry_price) / entry_price
         # 코드: if abs(gap_pct) > premarket_gap_limit → 정확히 같으면 허용
-        assert not (abs(gap_pct) > risk_config.max_price_gap_pct)
+        assert not (abs(gap_pct) > max_gap)
+
+    def test_gap_4pct_rejected_in_live_mode(self, monkeypatch):
+        """live(3%): +4% 갭은 초과 → 주문 건너뜀 조건 참 (demo 와 분기 다름)."""
+        monkeypatch.setenv("KIS_MODE", "live")
+        from config.mode_params import get_param
+        max_gap = get_param("max_price_gap_pct")
+        assert max_gap == 0.03
+
+        entry_price = 10_000
+        exp_price = 10_400  # +4%
+        gap_pct = (exp_price - entry_price) / entry_price
+        assert abs(gap_pct) > max_gap
 
 
 class TestDuplicateOrderPrevention:

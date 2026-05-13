@@ -768,7 +768,7 @@ class MonitorAgent(BaseAgent):
         # 지정가로 체결 확실성 확보. discount 는 KIS_MODE 별 분기:
         # demo 2% / live 1% (live 는 손절/트레일링 발동 시점에 추가 슬리피지 최소화).
         emergency_discount = get_param("emergency_sell_discount")
-        sell_price = _normalize_tick_price(int(current_price * (1 - emergency_discount))) if current_price > 0 else 0
+        sell_price = _normalize_tick_price(int(round(current_price * (1 - emergency_discount)))) if current_price > 0 else 0
 
         if self._kis is None:
             order_result = {"success": False, "error": "KIS API 미초기화"}

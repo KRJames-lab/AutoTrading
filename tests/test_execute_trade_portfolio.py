@@ -255,3 +255,51 @@ class TestExecuteSell:
         from agents.executors.trading import TradingAgent
         result = TradingAgent.execute_sell(agent, trade)
         agent._db.transaction.assert_not_called()
+
+
+class TestCheckPriceGapByMode:
+    """KIS_MODE 별 _check_price_gap 임계값 분기 — live 3% vs demo 5% 경계."""
+
+    def _check(self, monkeypatch, mode, current_price, target_price=10_000):
+        monkeypatch.setenv("KIS_MODE", mode)
+        from agents.executors.trading import TradingAgent
+        agent = _make_agent()
+        agent._kis.get_current_price.return_value = {"price": current_price}
+        return TradingAgent._check_price_gap(
+            agent, "005930", "테스트", "BUY", target_price,
+        )
+
+    def test_4pct_gap_rejected_in_live_mode(self, monkeypatch):
+        """live 3% 제한: +4% 갭 거부."""
+        result = self._check(monkeypatch, "live", current_price=10_400)
+        assert not result["passed"]
+
+    def test_4pct_gap_allowed_in_demo_mode(self, monkeypatch):
+        """demo 5% 제한: +4% 갭 허용 (live 와 분기 다름)."""
+        result = self._check(monkeypatch, "demo", current_price=10_400)
+        assert result["passed"]
+
+    def test_2pct_gap_allowed_in_both_modes(self, monkeypatch):
+        """양 모드 모두 2% 갭 허용 (live 3% > 2%, demo 5% > 2%)."""
+        live_result = self._check(monkeypatch, "live", current_price=10_200)
+        demo_result = self._check(monkeypatch, "demo", current_price=10_200)
+        assert live_result["passed"]
+        assert demo_result["passed"]
+
+    def test_6pct_gap_rejected_in_both_modes(self, monkeypatch):
+        """양 모드 모두 6% 갭 거부 (live 3% < 6%, demo 5% < 6%)."""
+        live_result = self._check(monkeypatch, "live", current_price=10_600)
+        demo_result = self._check(monkeypatch, "demo", current_price=10_600)
+        assert not live_result["passed"]
+        assert not demo_result["passed"]
+
+    def test_sell_immune_to_gap_in_live_mode(self, monkeypatch):
+        """SELL 은 갭 검증 면제 (live 3% 초과 갭이어도 통과) — 손절/익절 즉시 실행 원칙."""
+        monkeypatch.setenv("KIS_MODE", "live")
+        from agents.executors.trading import TradingAgent
+        agent = _make_agent()
+        agent._kis.get_current_price.return_value = {"price": 6_000}  # -40% (극단)
+        result = TradingAgent._check_price_gap(
+            agent, "005930", "테스트", "SELL", 10_000,
+        )
+        assert result["passed"]

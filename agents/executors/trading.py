@@ -260,6 +260,7 @@ class TradingAgent(BaseAgent):
 
         executions = []
         pending_orders = []
+        premarket_gap_limit = get_param("max_price_gap_pct")  # 동시호가도 동일 갭 허용 (모드별)
 
         for item in premarket_items:
             qty = self._calc_quantity(item)
@@ -273,7 +274,6 @@ class TradingAgent(BaseAgent):
 
             # 예상체결가 조회 → 주문 가격 보정 (매수만, 매도는 즉시 실행 원칙)
             order_price = entry_price
-            premarket_gap_limit = get_param("max_price_gap_pct")  # 동시호가도 동일 갭 허용
             if self._kis and action == "BUY":
                 expected = self._kis.get_expected_price(stock_code)
                 exp_price = expected.get("expected_price", 0)
@@ -1120,7 +1120,8 @@ class TradingAgent(BaseAgent):
     ) -> dict:
         """주문 전 현재가를 확인하고 목표가 대비 갭이 허용 범위 내인지 검증
 
-        BUY: 현재가가 목표가 대비 ±5% 이상 괴리 시 거부
+        BUY: 현재가가 목표가 대비 max_price_gap_pct(KIS_MODE 별: demo 5% / live 3%)
+             이상 괴리 시 거부
         SELL: 갭 검증 면제 (손절/익절은 즉시 실행되어야 함)
         """
         if not self._kis or target_price <= 0:

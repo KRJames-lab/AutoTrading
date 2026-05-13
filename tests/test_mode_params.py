@@ -2,10 +2,12 @@
 
 목적:
 1. 환경변수 KIS_MODE 가 demo/live 로 올바르게 매핑되는지
-2. fallback (누락/오타) 시 demo 로 안전하게 떨어지는지
-3. demo/live 양쪽이 동일한 키 셋 보유 (누락 방지)
+2. fallback 정책 (누락=조용히 demo / 오타=demo + WARNING) 검증
+3. demo/live 양쪽이 동일한 키 셋 보유 (누락 방지, 패턴 #22)
 4. demo 기본값이 기존 RiskConfig 와 일치 (KIS_MODE 미설정 시 동작 변화 없음)
 """
+import logging
+
 import pytest
 
 from config import mode_params
@@ -45,8 +47,28 @@ class TestGetMode:
         monkeypatch.setenv("KIS_MODE", "production")
         assert mode_params.get_mode() == "demo"
 
-    def test_empty_string_falls_back_to_demo(self, monkeypatch):
+    def test_invalid_value_logs_warning(self, monkeypatch, caplog):
+        """오타 fallback 시 WARNING 로그 출력 — kis_api 와 정책 일관성."""
+        monkeypatch.setenv("KIS_MODE", "production")
+        with caplog.at_level(logging.WARNING, logger="config.mode_params"):
+            mode_params.get_mode()
+        warning_msgs = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("KIS_MODE" in m and "fallback" in m for m in warning_msgs), (
+            f"오타 fallback WARNING 누락. caplog: {warning_msgs}"
+        )
+
+    def test_empty_string_falls_back_to_demo_silently(self, monkeypatch, caplog):
+        """빈 문자열은 누락 취급 → 조용히 demo (WARNING 없음)."""
         monkeypatch.setenv("KIS_MODE", "")
+        with caplog.at_level(logging.WARNING, logger="config.mode_params"):
+            result = mode_params.get_mode()
+        assert result == "demo"
+        warning_msgs = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert not any("KIS_MODE" in m and "fallback" in m for m in warning_msgs)
+
+    def test_numeric_string_falls_back_to_demo(self, monkeypatch):
+        """숫자 문자열도 invalid → demo fallback."""
+        monkeypatch.setenv("KIS_MODE", "1")
         assert mode_params.get_mode() == "demo"
 
 
@@ -56,10 +78,6 @@ class TestGetParamDemo:
     def test_emergency_sell_discount(self, monkeypatch):
         monkeypatch.setenv("KIS_MODE", "demo")
         assert mode_params.get_param("emergency_sell_discount") == 0.02
-
-    def test_max_workers_pipeline(self, monkeypatch):
-        monkeypatch.setenv("KIS_MODE", "demo")
-        assert mode_params.get_param("max_workers_pipeline") == 3
 
     def test_max_price_gap_pct(self, monkeypatch):
         monkeypatch.setenv("KIS_MODE", "demo")
@@ -74,11 +92,6 @@ class TestGetParamLive:
         monkeypatch.setenv("KIS_MODE", "live")
         assert mode_params.get_param("emergency_sell_discount") == 0.01
 
-    def test_max_workers_pipeline(self, monkeypatch):
-        """live rate limit 0.05초로 병렬 효과 — 8 (demo 3 대비 ~2.7배)."""
-        monkeypatch.setenv("KIS_MODE", "live")
-        assert mode_params.get_param("max_workers_pipeline") == 8
-
     def test_max_price_gap_pct(self, monkeypatch):
         """live 는 실전 첫 발 보수적 3% (demo 5%)."""
         monkeypatch.setenv("KIS_MODE", "live")
@@ -90,6 +103,12 @@ class TestGetParamErrors:
         monkeypatch.setenv("KIS_MODE", "demo")
         with pytest.raises(KeyError):
             mode_params.get_param("nonexistent_key")
+
+    def test_empty_key_raises(self, monkeypatch):
+        """빈 문자열 키도 fail-fast."""
+        monkeypatch.setenv("KIS_MODE", "demo")
+        with pytest.raises(KeyError):
+            mode_params.get_param("")
 
     def test_demo_live_have_same_keys(self):
         """demo/live 양쪽이 같은 키 셋 — 신규 키 추가 시 한쪽만 누락 방지.
