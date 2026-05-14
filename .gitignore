@@ -24,8 +24,8 @@ data/*backup*
 # Reports (전체 제외 — html 산출물 + StockAnalysis 데이터 + Archive 모두)
 reports/
 
-# Logs
-logs/*.log
+# Logs (Archive 하위 포함, 일별 분리된 trading_YYYY-MM-DD.log 모두 무시)
+logs/**/*.log
 
 # IDE
 .idea/
