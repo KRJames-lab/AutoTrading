@@ -638,6 +638,12 @@ class TradingAgent(BaseAgent):
         today = datetime.now().strftime("%Y-%m-%d")
         active_items = self._db.get_active_watchlist(today)
 
+        # 09:03 이전엔 동시호가(pre_market=1) 항목 제외 — check_premarket_fills 가
+        # 같은 가드로 status 미갱신이라, 함께 막지 않으면 [장중진입] 경로 중복 매수
+        now = datetime.now()
+        if now.hour == 9 and now.minute < 3:
+            active_items = [it for it in active_items if not it.get("pre_market")]
+
         if not active_items:
             return premarket_results if premarket_results else []
 

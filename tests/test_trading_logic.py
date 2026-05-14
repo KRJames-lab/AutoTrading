@@ -1,5 +1,6 @@
 """매매 로직 테스트 - 수량 계산, 지정가 산출, 중복 주문 방지"""
 import sys
+from datetime import datetime
 import pytest
 from unittest.mock import MagicMock, patch
 
@@ -974,3 +975,110 @@ class TestCheckWatchlistEntryPortfolioCacheFallback:
         assert expired_marked, (
             "qty=0 BUY 는 EXPIRED 로 마킹되어 다음 사이클 무한 재시도 방지"
         )
+
+
+class TestCheckWatchlistEntryPremarketDuplicateGuard:
+    """check_watchlist_entry() — 09:00~09:02 동시호가 워치리스트 [장중진입] 중복 매수 차단.
+
+    Why: c5f3cbb 1분 주기 전환에서 check_premarket_fills 만 09:03 가드를 받고
+         check_watchlist_entry 의 메인 진입 루프는 가드 누락 → 동시호가 PENDING
+         워치리스트가 09:00~09:02 사이 [장중진입] 경로로 또 매수되어 4주 결정이
+         실제 8주 매수로 실행되던 5/14 CRITICAL 버그.
+    """
+
+    def _setup_with_item(self, *, pre_market: int):
+        agent = _make_trading_agent(
+            portfolio=[],
+            daily_summary={"total_asset": 30_000_000},
+        )
+        agent._db.get_active_watchlist.return_value = [{
+            "stock_code": "079550",
+            "stock_name": "LIG넥스원",
+            "action": "BUY",
+            "type": "ADD",
+            "entry_price": 873_000,
+            "chase_limit": 916_650,
+            "cancel_below": 829_350,
+            "position_pct": 0.12,
+            "status": "PENDING",
+            "first_fill_qty": 0,
+            "pre_market": pre_market,
+        }]
+        agent.check_premarket_fills = MagicMock(return_value=[])
+        agent.get_current_price = MagicMock(return_value=873_000)
+        agent._execute_single_trade = MagicMock(return_value={
+            "stock_code": "079550",
+            "stock_name": "LIG넥스원",
+            "action": "BUY",
+            "price": 873_000,
+            "quantity": 4,
+            "status": "EXECUTED",
+            "message": "",
+        })
+        agent._update_portfolio_after_buy = MagicMock()
+        agent._update_portfolio_after_sell = MagicMock()
+        agent._db.update_watchlist_status = MagicMock()
+        agent._db.save_agent_report = MagicMock()
+        tx = MagicMock()
+        tx.__enter__ = MagicMock(return_value=None)
+        tx.__exit__ = MagicMock(return_value=False)
+        agent._db.transaction = MagicMock(return_value=tx)
+        return agent
+
+    def _patch_now(self, monkeypatch, *, hour: int, minute: int):
+        fixed = datetime(2026, 5, 14, hour, minute, 0)
+
+        class FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed
+
+        monkeypatch.setattr("agents.executors.trading.datetime", FakeDatetime)
+
+    def test_premarket_blocked_at_0900(self, monkeypatch):
+        """09:00 — pre_market=1 항목은 [장중진입] 으로 매수 시도 안 됨."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup_with_item(pre_market=1)
+        self._patch_now(monkeypatch, hour=9, minute=0)
+        TradingAgent.check_watchlist_entry(agent)
+        assert not agent._execute_single_trade.called, (
+            "09:00 시점에 pre_market=1 워치리스트가 [장중진입] 경로로 매수됨 — "
+            "5/14 LIG넥스원 중복 매수 버그 재발"
+        )
+
+    def test_premarket_blocked_at_0902(self, monkeypatch):
+        """09:02 — pre_market=1 항목 차단 유지 (가드 경계 내부)."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup_with_item(pre_market=1)
+        self._patch_now(monkeypatch, hour=9, minute=2)
+        TradingAgent.check_watchlist_entry(agent)
+        assert not agent._execute_single_trade.called
+
+    def test_premarket_allowed_at_0903(self, monkeypatch):
+        """09:03 — 가드 풀려 pre_market=1 PENDING 도 정상 진입 (부분체결 재진입 경로 보존)."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup_with_item(pre_market=1)
+        self._patch_now(monkeypatch, hour=9, minute=3)
+        TradingAgent.check_watchlist_entry(agent)
+        assert agent._execute_single_trade.called, (
+            "09:03 이후엔 pre_market=1 PENDING 항목도 [장중진입] 으로 처리되어야 함 "
+            "(check_premarket_fills 가 부분체결 시 status=PENDING 유지로 재진입 기대)"
+        )
+
+    def test_non_premarket_allowed_at_0900(self, monkeypatch):
+        """09:00 — pre_market=0 (장중 진입 전용) 항목은 가드와 무관하게 정상 진입."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup_with_item(pre_market=0)
+        self._patch_now(monkeypatch, hour=9, minute=0)
+        TradingAgent.check_watchlist_entry(agent)
+        assert agent._execute_single_trade.called, (
+            "pre_market=0 항목까지 막히면 09:00~09:02 진입 자체가 사라짐 — 과도 차단"
+        )
+
+    def test_premarket_allowed_at_1000(self, monkeypatch):
+        """10:00 — 가드는 09:00~09:02 한정. 다른 시각엔 pre_market=1 도 정상 처리."""
+        from agents.executors.trading import TradingAgent
+        agent = self._setup_with_item(pre_market=1)
+        self._patch_now(monkeypatch, hour=10, minute=0)
+        TradingAgent.check_watchlist_entry(agent)
+        assert agent._execute_single_trade.called
