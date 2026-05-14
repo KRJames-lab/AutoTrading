@@ -1,7 +1,9 @@
 """자동매매 시스템 메인 진입점 - 정전/네트워크 장애 자동 복구 지원"""
 import argparse
 import logging
+import shutil
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from config.settings import AppConfig, LOGS_DIR
@@ -11,6 +13,62 @@ from core.database import Database
 from core.retry import check_internet, wait_for_internet
 from core.scheduler import TradingScheduler, _is_market_holiday
 from pipeline import TradingPipeline
+
+
+class DailyFileHandler(logging.FileHandler):
+    """파일명에 날짜 포함 + 자정 자동 전환 + N일 초과 파일은 Archive 로 이동.
+
+    활성 파일: logs/trading_YYYY-MM-DD.log
+    Archive 시점: 자정 전환 후 첫 emit 호출 (다음 날 첫 로그).
+    keep_days 이전 trading_*.log 가 logs/Archive/ 로 이동 (삭제하지 않고 보관).
+    레거시 logs/trading.log 는 패턴(trading_*.log) 미일치라 영향 없음.
+    """
+
+    def __init__(self, log_dir, base_name="trading", encoding="utf-8", keep_days=14):
+        self._log_dir = Path(log_dir)
+        self._archive_dir = self._log_dir / "Archive"
+        self._base_name = base_name
+        self._keep_days = keep_days
+        self._current_date = self._today()
+        super().__init__(self._path_for(self._current_date), encoding=encoding)
+
+    @staticmethod
+    def _today():
+        return datetime.now().strftime("%Y-%m-%d")
+
+    def _path_for(self, date_str):
+        return str(self._log_dir / f"{self._base_name}_{date_str}.log")
+
+    def _archive_old_files(self):
+        """current_date 기준 keep_days 이전 trading_*.log 를 Archive/ 로 이동."""
+        try:
+            self._archive_dir.mkdir(exist_ok=True)
+        except OSError:
+            return
+        cutoff = datetime.strptime(self._current_date, "%Y-%m-%d") - timedelta(
+            days=self._keep_days
+        )
+        for f in self._log_dir.glob(f"{self._base_name}_*.log"):
+            try:
+                date_part = f.stem.split("_", 1)[1]
+                file_date = datetime.strptime(date_part, "%Y-%m-%d")
+            except (IndexError, ValueError):
+                continue
+            if file_date < cutoff:
+                try:
+                    shutil.move(str(f), str(self._archive_dir / f.name))
+                except OSError:
+                    pass
+
+    def emit(self, record):
+        today = self._today()
+        if today != self._current_date:
+            self.close()
+            self._current_date = today
+            self.baseFilename = self._path_for(today)
+            self.stream = self._open()
+            self._archive_old_files()
+        super().emit(record)
 
 
 def setup_logging(log_level: str = "INFO"):
@@ -27,9 +85,7 @@ def setup_logging(log_level: str = "INFO"):
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[
             logging.StreamHandler(sys.stdout),
-            logging.FileHandler(
-                LOGS_DIR / "trading.log", encoding="utf-8",
-            ),
+            DailyFileHandler(LOGS_DIR, keep_days=14),
         ],
     )
 
