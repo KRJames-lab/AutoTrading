@@ -48,8 +48,8 @@ class RiskConfig:
     max_price_gap_pct: float = 0.05      # 동시호가 갭 허용 범위 5%
     intraday_entry_band_pct: float = 0.03  # 장중 재진입 밴드 3%
     max_watchlist_items: int = 8          # 워치리스트 최대 종목 수
-    max_daily_cash_change_pct: float = 0.10           # 목표 현금 일일 변화 한도 (레짐 유지)
-    max_daily_cash_change_pct_regime_shift: float = 0.20  # 레짐 전환 시 완화 한도
+    max_daily_cash_change_pct: float = 0.20           # 목표 현금 일일 변화 한도 (레짐 유지). 2026-05-15: 적극 진입 가이드(d84fe5e, 평균 매수 비중 18~20%) 정합성으로 ±10%p → ±20%p
+    max_daily_cash_change_pct_regime_shift: float = 0.30  # 레짐 전환 시 완화 한도. 2026-05-15: 유지 한도 ±20%p 와 +10%p 전환 보너스 유지 → ±30%p
     cash_anchor_max_age_days: int = 7    # 앵커 참조 최대 거래일 (초과 시 bypass)
 
 
