@@ -184,6 +184,21 @@ def _build_final_decisions(
             if isinstance(new_pct, (int, float)) and not isinstance(new_pct, bool):
                 position_pct = new_pct
 
+        # LLM 이 adjusted_pct ≤ 0 으로 "오늘 매수 보류" 권고한 ADD 는 final_decisions
+        # 에서 제외. 이대로 BUY action + position_pct=0 을 통과시키면 strategy 가
+        # watchlist 에 0 비중으로 주입 → response_validator 가 0.05~0.30 범위 위반으로
+        # 워치리스트 통째 reject → 정상 항목까지 매수 시도 실패(5/15 셀트리온 사고).
+        # 메모리 #18 (qty=0 영구 상태 → EXPIRED) 의 동형: "의도적 0" 은 명시적 제외.
+        if dtype == "ADD" and isinstance(position_pct, (int, float)) \
+                and not isinstance(position_pct, bool) and position_pct <= 0:
+            adj_reason = (adj or {}).get("reason", "") if adj else ""
+            logger.warning(
+                "[리스크] %s ADD 보류 권고 (adjusted_pct=%.4f ≤ 0) — "
+                "final_decisions 에서 제외. LLM 사유: %s",
+                code, position_pct, adj_reason[:200] if adj_reason else "(없음)",
+            )
+            continue
+
         # 신규 ADD 22% 캡 (정책 코드 강제 — LLM 환각 차단).
         # 매니저 컨벤션: 피라미딩 ADD 는 reason 이 "PYRAMIDING: " prefix 로 시작.
         # 신규 ADD 는 단독으로 최대 22% 까지, 피라미딩 ADD 로만 22%→30% 상한 도달.

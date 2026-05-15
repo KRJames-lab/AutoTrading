@@ -285,5 +285,94 @@ class TestBuildFinalDecisionsTypeRestriction(unittest.TestCase):
         self.assertAlmostEqual(final[0]["position_pct"], 0.10)
 
 
+class TestBuildFinalDecisionsZeroAdjustmentGuard(unittest.TestCase):
+    """LLM 이 adjusted_pct ≤ 0 으로 'ADD 보류' 권고한 케이스 처리.
+
+    Why: 5/15 셀트리온 사고 — LLM 이 일일 한도 위반 방지 의도로 adjusted_pct=0 권고.
+         시스템이 BUY action + position_pct=0 을 final_decisions 에 그대로 통과시키면
+         strategy 가 watchlist 에 0 비중으로 주입 → response_validator 가 0.05~0.30
+         범위 위반으로 워치리스트 통째 reject → 정상 항목까지 매수 시도 실패.
+         메모리 #18 (qty=0 영구 상태 → EXPIRED) 의 동형: '의도적 0' 은 명시적 제외.
+    """
+
+    def test_add_with_zero_adjusted_pct_excluded(self):
+        """adjusted_pct=0 ADD → final_decisions 에서 제외"""
+        manager_decisions = [
+            {"type": "ADD", "stock_code": "068270", "stock_name": "셀트리온",
+             "position_pct": 0.15},
+        ]
+        adjustments = [
+            {"stock_code": "068270", "adjusted_pct": 0.0,
+             "reason": "일일 현금 변화 한도 위반 방지 — 추가 매수 여력 0%"},
+        ]
+        final = _build_final_decisions(manager_decisions, adjustments)
+        codes = [d.get("stock_code") for d in final]
+        self.assertNotIn("068270", codes,
+            "adjusted_pct=0 ADD 가 final_decisions 에 남으면 strategy → "
+            "response_validator 가 0.05~0.30 범위 위반으로 워치리스트 통째 reject")
+
+    def test_add_with_negative_adjusted_pct_excluded(self):
+        """adjusted_pct<0 (LLM 환각/오타) ADD → 방어적 제외"""
+        manager_decisions = [
+            {"type": "ADD", "stock_code": "068270", "position_pct": 0.15},
+        ]
+        adjustments = [
+            {"stock_code": "068270", "adjusted_pct": -0.05,
+             "reason": "음수 환각"},
+        ]
+        final = _build_final_decisions(manager_decisions, adjustments)
+        codes = [d.get("stock_code") for d in final]
+        self.assertNotIn("068270", codes)
+
+    def test_add_with_positive_adjusted_pct_kept(self):
+        """adjusted_pct > 0 ADD 는 정상 통과 (회귀 방지)"""
+        manager_decisions = [
+            {"type": "ADD", "stock_code": "068270", "position_pct": 0.15},
+        ]
+        adjustments = [
+            {"stock_code": "068270", "adjusted_pct": 0.10, "reason": "축소"},
+        ]
+        final = _build_final_decisions(manager_decisions, adjustments)
+        codes = [d.get("stock_code") for d in final]
+        self.assertIn("068270", codes,
+            "정상 adjusted_pct=0.10 까지 제외되면 과도 차단")
+        item = next(d for d in final if d.get("stock_code") == "068270")
+        self.assertAlmostEqual(item["position_pct"], 0.10)
+
+    def test_zero_guard_does_not_affect_reduce_adjustments(self):
+        """REDUCE 는 adjustments 무시 정책이라 adjusted_pct=0 가드 영향 받지 않음"""
+        manager_decisions = [
+            {"type": "REDUCE", "stock_code": "068270", "position_pct": 0.05},
+        ]
+        adjustments = [
+            {"stock_code": "068270", "adjusted_pct": 0.0, "reason": "환각"},
+        ]
+        final = _build_final_decisions(manager_decisions, adjustments)
+        # REDUCE 는 매니저 원본 0.05 유지 (제외되면 안 됨)
+        self.assertEqual(len(final), 1)
+        self.assertEqual(final[0]["type"], "REDUCE")
+        self.assertAlmostEqual(final[0]["position_pct"], 0.05)
+
+    def test_other_normal_adds_preserved_when_one_zero_excluded(self):
+        """ADD 중 한 종목만 adjusted_pct=0 → 그 종목만 제외, 나머지는 정상 통과.
+
+        5/15 잠재 폭탄 시나리오 (validator 통째 reject 회피).
+        """
+        manager_decisions = [
+            {"type": "ADD", "stock_code": "068270", "position_pct": 0.15},
+            {"type": "ADD", "stock_code": "207940", "position_pct": 0.20},
+        ]
+        adjustments = [
+            {"stock_code": "068270", "adjusted_pct": 0.0, "reason": "보류"},
+            {"stock_code": "207940", "adjusted_pct": 0.15, "reason": "축소"},
+        ]
+        final = _build_final_decisions(manager_decisions, adjustments)
+        codes = [d.get("stock_code") for d in final]
+        self.assertNotIn("068270", codes)
+        self.assertIn("207940", codes)
+        item = next(d for d in final if d.get("stock_code") == "207940")
+        self.assertAlmostEqual(item["position_pct"], 0.15)
+
+
 if __name__ == "__main__":
     unittest.main()
