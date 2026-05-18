@@ -115,7 +115,7 @@ def _resolve_same_code_conflicts(decisions: list[dict]) -> list[dict]:
             continue
         resolved.append(d)
 
-    # ADD + ADD 동일 코드 → position_pct 합산 후 한 건만 유지 (30% 상한 캡).
+    # ADD + ADD 동일 코드 → position_pct 합산 후 한 건만 유지 (35% 상한 캡).
     # 매니저가 같은 종목에 ADD 두 개(예: 신규 + 피라미딩)를 별도 항목으로 출력하면
     # _clip_buy_decisions 가 두 건 모두 합산해 현금 과소 추정 → upper_pass_through
     # 빈발 등 클리핑 정확도 저하. 미리 합쳐 한 건으로 통합.
@@ -131,10 +131,10 @@ def _resolve_same_code_conflicts(decisions: list[dict]) -> list[dict]:
                 pa = pct_a if isinstance(pct_a, (int, float)) and not isinstance(pct_a, bool) else 0.0
                 pb = pct_b if isinstance(pct_b, (int, float)) and not isinstance(pct_b, bool) else 0.0
                 raw_total = pa + pb
-                total = min(raw_total, 0.30)
-                if raw_total > 0.30:
+                total = min(raw_total, 0.35)
+                if raw_total > 0.35:
                     logger.warning(
-                        "[리스크] 같은 stock_code=%s ADD 중복 합산=%.3f > 0.30 — 30%% 캡 적용",
+                        "[리스크] 같은 stock_code=%s ADD 중복 합산=%.3f > 0.35 — 35%% 캡 적용",
                         code, raw_total,
                     )
                 final_resolved[add_index_by_code[code]] = {**first, "position_pct": total}
@@ -186,7 +186,7 @@ def _build_final_decisions(
 
         # LLM 이 adjusted_pct ≤ 0 으로 "오늘 매수 보류" 권고한 ADD 는 final_decisions
         # 에서 제외. 이대로 BUY action + position_pct=0 을 통과시키면 strategy 가
-        # watchlist 에 0 비중으로 주입 → response_validator 가 0.05~0.30 범위 위반으로
+        # watchlist 에 0 비중으로 주입 → response_validator 가 0.05~0.35 범위 위반으로
         # 워치리스트 통째 reject → 정상 항목까지 매수 시도 실패(5/15 셀트리온 사고).
         # 메모리 #18 (qty=0 영구 상태 → EXPIRED) 의 동형: "의도적 0" 은 명시적 제외.
         if dtype == "ADD" and isinstance(position_pct, (int, float)) \
@@ -199,9 +199,9 @@ def _build_final_decisions(
             )
             continue
 
-        # 신규 ADD 22% 캡 (정책 코드 강제 — LLM 환각 차단).
+        # 신규 ADD 25% 캡 (정책 코드 강제 — LLM 환각 차단).
         # 매니저 컨벤션: 피라미딩 ADD 는 reason 이 "PYRAMIDING: " prefix 로 시작.
-        # 신규 ADD 는 단독으로 최대 22% 까지, 피라미딩 ADD 로만 22%→30% 상한 도달.
+        # 신규 ADD 는 단독으로 최대 25% 까지, 피라미딩 ADD 로만 25%→35% 상한 도달.
         # 이 캡이 _clip_buy_decisions 의 현금 클리핑보다 먼저 적용되어야 클리핑이
         # 줄인 비중을 다시 늘릴 수 없음.
         if dtype == "ADD" and isinstance(position_pct, (int, float)) \
@@ -209,17 +209,17 @@ def _build_final_decisions(
             reason = d.get("reason", "") or ""
             # `PYRAMIDING:` 뒤에 공백이 있는 경우만 인정 (매니저 컨벤션과 정확히 일치).
             # 공백 누락(`PYRAMIDING:확신도`) 케이스를 가짜 피라미딩으로 통과시키면
-            # 신규 ADD 가 22% 캡을 우회하므로 정규식으로 엄격 매칭.
+            # 신규 ADD 가 25% 캡을 우회하므로 정규식으로 엄격 매칭.
             is_pyramiding = isinstance(reason, str) and bool(
                 re.match(r"^PYRAMIDING:\s", reason)
             )
-            if not is_pyramiding and position_pct > 0.22:
+            if not is_pyramiding and position_pct > 0.25:
                 logger.warning(
-                    "[리스크] %s 신규 ADD position_pct=%.3f > 0.22 — 22%% 캡 적용 "
+                    "[리스크] %s 신규 ADD position_pct=%.3f > 0.25 — 25%% 캡 적용 "
                     "(피라미딩이면 reason 에 'PYRAMIDING: ' prefix 필요)",
                     code, position_pct,
                 )
-                position_pct = 0.22
+                position_pct = 0.25
 
         item = {**d, "type": dtype, "action": action}
         if position_pct is not None:
@@ -514,7 +514,7 @@ class RiskAgent(AnalystAgent):
             "- 매니저의 type/action 결정은 너가 변경하지 않는다 (시스템이 보존)\n"
             "- 너의 역할은 신규 매수(ADD) 비중(position_pct)만 조정하는 것\n"
             "- 조정이 필요한 ADD 종목만 adjustments 에 포함 (조정 불필요면 빈 배열)\n"
-            "- adjustments[].adjusted_pct 는 0.00~0.30 범위 숫자\n"
+            "- adjustments[].adjusted_pct 는 0.00~0.35 범위 숫자\n"
             "- ADD 가 아닌 type (HOLD/EXIT/REDUCE/SKIP) 은 adjustments 대상이 아님:\n"
             "  - HOLD/EXIT/SKIP: 매도 또는 보유 유지라 비중 조정이 의미 없음\n"
             "  - REDUCE: 매니저의 잔존 목표 비중이 이미 의사결정. LLM 추가 조정은 의미 모호\n\n"

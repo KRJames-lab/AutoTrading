@@ -856,11 +856,11 @@ class TestManagerPromptPyramidingConvention:
         assert "PYRAMIDING:" in prompt, "PYRAMIDING reason 컨벤션 누락"
         assert "확신도" in prompt, "확신도 판단 기준 누락"
         assert "분산 정도 가이드" in prompt, "분산 정도 가이드 섹션 누락"
-        assert "신규 ADD" in prompt and "22%" in prompt, (
-            "신규 ADD 최대 22% 가이드 누락"
+        assert "신규 ADD" in prompt and "25%" in prompt, (
+            "신규 ADD 최대 25% 가이드 누락"
         )
-        assert "피라미딩 ADD" in prompt and "30% 상한" in prompt, (
-            "피라미딩 ADD 30% 상한 가이드 누락"
+        assert "피라미딩 ADD" in prompt and "35% 상한" in prompt, (
+            "피라미딩 ADD 35% 상한 가이드 누락"
         )
 
 

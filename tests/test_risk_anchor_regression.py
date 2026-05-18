@@ -106,22 +106,22 @@ class TestCritical1BypassAnchorZero:
 # ---------------------------------------------------------------------------
 
 class TestCritical2BuyTotalMismatch:
-    """position_pct=0.35 인 ADD 결정이 있을 때
-    - run_with_portfolio(L389-395): `0 < pct <= 0.30` → 0.35 는 제외됨 → buy_total 과소계산
-    - _clip_buy_decisions(L178-185): `pct > 0` → 0.35 포함 → buy_total 올바름
+    """position_pct=0.40 인 ADD 결정이 있을 때 (2026-05-18 캡 0.30→0.35 확장 후 평행 이동)
+    - run_with_portfolio(L389-395): `0 < pct <= 0.35` → 0.40 는 제외됨 → buy_total 과소계산
+    - _clip_buy_decisions(L178-185): `pct > 0` → 0.40 포함 → buy_total 올바름
 
     두 경로가 서로 다른 buy_total 을 사용하므로 LLM 에 전달되는 post_buy_cash_pct 가
     실제 클리핑 기준과 다른 값으로 표시됩니다.
     """
 
     def test_oversized_position_excluded_from_prompt_buytotal(self):
-        """run_with_portfolio 의 L389-395 필터가 0.35 를 제외하는지 확인."""
+        """run_with_portfolio 의 L389-395 필터가 0.40 를 제외하는지 확인."""
         total_asset = 10_000_000
         cash = 5_000_000
 
         decisions_with_oversized = [
             {"type": "ADD", "stock_code": "000001", "stock_name": "종목A",
-             "position_pct": 0.35, "action": "BUY"},
+             "position_pct": 0.40, "action": "BUY"},
         ]
 
         # L389-395 필터를 직접 재현
@@ -130,7 +130,7 @@ class TestCritical2BuyTotalMismatch:
             for d in decisions_with_oversized
             if d.get("type") in ("ADD", "SWAP")
             and isinstance(d.get("position_pct"), (int, float))
-            and 0 < d["position_pct"] <= 0.30
+            and 0 < d["position_pct"] <= 0.35
         )
         # _clip_buy_decisions 필터
         buy_total_clip = sum(
@@ -144,19 +144,19 @@ class TestCritical2BuyTotalMismatch:
 
         # 버그: 두 값이 다르다
         assert buy_total_prompt != buy_total_clip, (
-            "position_pct=0.35 에 대해 두 필터가 동일한 결과를 냄 — 불일치 없음"
+            "position_pct=0.40 에 대해 두 필터가 동일한 결과를 냄 — 불일치 없음"
         )
-        assert buy_total_prompt == pytest.approx(0.0), "프롬프트 계산은 0.35 를 제외해야 함"
-        assert buy_total_clip == pytest.approx(0.35 * total_asset), "_clip 계산은 0.35 를 포함해야 함"
+        assert buy_total_prompt == pytest.approx(0.0), "프롬프트 계산은 0.40 를 제외해야 함"
+        assert buy_total_clip == pytest.approx(0.40 * total_asset), "_clip 계산은 0.40 를 포함해야 함"
 
     def test_clip_buy_decisions_includes_oversized_position(self):
-        """_clip_buy_decisions 는 position_pct=0.35 를 buy_total 에 포함한다."""
+        """_clip_buy_decisions 는 position_pct=0.40 를 buy_total 에 포함한다."""
         total_asset = 10_000_000
         cash = 3_000_000  # 현금 부족 → 클리핑 필요
 
         decisions = [
             {"type": "ADD", "stock_code": "000001", "stock_name": "종목A",
-             "position_pct": 0.35, "action": "BUY"},
+             "position_pct": 0.40, "action": "BUY"},
         ]
 
         _, clip_info = _clip_buy_decisions(
@@ -168,8 +168,8 @@ class TestCritical2BuyTotalMismatch:
             holdings=[],
         )
 
-        # 0.35 * 10M = 3.5M BUY → cash=3M → projected_cash=-0.5M → 하방 클리핑
-        assert clip_info["original_buy_total"] == pytest.approx(0.35 * total_asset)
+        # 0.40 * 10M = 4.0M BUY → cash=3M → projected_cash=-1.0M → 하방 클리핑
+        assert clip_info["original_buy_total"] == pytest.approx(0.40 * total_asset)
         assert clip_info["reason"] in ("lower_clipped", "pass_through")
 
     def test_run_with_portfolio_prompt_understates_buy(self):
@@ -201,7 +201,7 @@ class TestCritical2BuyTotalMismatch:
                 "adjustments": [],
                 "final_decisions": [
                     {"type": "ADD", "stock_code": "000001", "stock_name": "종목A",
-                     "position_pct": 0.35, "action": "BUY"},
+                     "position_pct": 0.40, "action": "BUY"},
                 ],
             }
 
@@ -210,17 +210,17 @@ class TestCritical2BuyTotalMismatch:
         from agents.analysts.risk import RiskAgent
         pd = _make_portfolio_decision(decisions=[
             {"type": "ADD", "stock_code": "000001", "stock_name": "종목A",
-             "position_pct": 0.35, "action": "BUY"},
+             "position_pct": 0.40, "action": "BUY"},
         ])
         RiskAgent.run_with_portfolio(agent, pd)
 
         assert len(captured_prompt) == 1
         prompt_text = captured_prompt[0]
 
-        # 프롬프트 계산: 0.35 > 0.30 이므로 buy_total=0, post_buy_cash=cash=3M
+        # 프롬프트 계산: 0.40 > 0.35 이므로 buy_total=0, post_buy_cash=cash=3M
         # post_buy_cash_pct = 3M/10M = 30%
-        # 실제 클리핑 기준: buy_total=3.5M, projected=-5% → 0.35 포함
-        # 두 값이 다르므로 프롬프트에 "30%" 가 표시됨 (실제로는 -5%)
+        # 실제 클리핑 기준: buy_total=4M, projected=-10% → 0.40 포함
+        # 두 값이 다르므로 프롬프트에 "30%" 가 표시됨 (실제로는 -10%)
         assert "30%" in prompt_text or "3,000,000" in prompt_text or "post_buy" in prompt_text.lower(), (
             "프롬프트에 post_buy_cash 관련 수치가 없어 검증 불가"
         )

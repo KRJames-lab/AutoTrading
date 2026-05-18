@@ -29,7 +29,7 @@ class ResponseValidator:
     # 목표가 합리성 범위 (전일 종가 대비) - 한국 주식 상한가 +30% 감안
     PRICE_TOLERANCE = 0.20  # +-20% (중기 전략 기준)
 
-    def __init__(self, known_stock_codes: set[str] | None = None, max_position_pct: float = 0.30):
+    def __init__(self, known_stock_codes: set[str] | None = None, max_position_pct: float = 0.35):
         """
         Args:
             known_stock_codes: 유효한 종목 코드 집합 (한투 API에서 로드)
@@ -59,7 +59,7 @@ class ResponseValidator:
                     "action": "BUY/SELL/HOLD",
                     "reason": str,
                     "target_price": float (> 0),
-                    "position_pct": float (0.0~0.30)
+                    "position_pct": float (0.0~0.35)
                 }
             ]
         }
@@ -225,10 +225,10 @@ class ResponseValidator:
             if isinstance(position_pct, (int, float)):
                 if action == "SELL":
                     # SELL/EXIT는 position_pct 0.00 허용 (비중 축소/청산)
-                    if position_pct < 0 or position_pct > 0.30:
-                        item_errors.append(f"{prefix}: position_pct {position_pct:.2f} 범위 초과 (SELL: 0.00~0.30)")
-                elif position_pct < 0.05 or position_pct > 0.30:
-                    item_errors.append(f"{prefix}: position_pct {position_pct:.2f} 범위 초과 (0.05~0.30)")
+                    if position_pct < 0 or position_pct > 0.35:
+                        item_errors.append(f"{prefix}: position_pct {position_pct:.2f} 범위 초과 (SELL: 0.00~0.35)")
+                elif position_pct < 0.05 or position_pct > 0.35:
+                    item_errors.append(f"{prefix}: position_pct {position_pct:.2f} 범위 초과 (0.05~0.35)")
                 # BUY 측 비중만 총합에 합산 (SELL 은 현금을 늘리므로 제외)
                 if not item_errors and action != "SELL":
                     total_pct += position_pct
@@ -267,9 +267,9 @@ class ResponseValidator:
                         item_errors.append(
                             f"{prefix}: REDUCE 인데 sell_target_pct 누락 또는 잘못된 타입"
                         )
-                    elif sell_target < 0 or sell_target > 0.30:
+                    elif sell_target < 0 or sell_target > 0.35:
                         item_errors.append(
-                            f"{prefix}: sell_target_pct {sell_target:.2f} 범위 초과 (0.00~0.30)"
+                            f"{prefix}: sell_target_pct {sell_target:.2f} 범위 초과 (0.00~0.35)"
                         )
                 else:  # EXIT, ADD
                     if sell_target is not None:

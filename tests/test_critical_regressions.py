@@ -126,10 +126,10 @@ class TestCritical1BypassSavesZeroAnchor:
 # ---------------------------------------------------------------------------
 
 class TestCritical2BuyTotalFilterMismatch:
-    """position_pct=0.35 인 ADD 결정이 있을 때
+    """position_pct=0.40 인 ADD 결정이 있을 때 (2026-05-18 캡 0.30→0.35 확장 후 평행 이동)
 
-    run_with_portfolio L389-395:  `0 < pct <= 0.30` → 0.35 제외 → buy_total=0
-    _clip_buy_decisions L178-185: `pct > 0`         → 0.35 포함 → buy_total=3,500,000
+    run_with_portfolio L389-395:  `0 < pct <= 0.35` → 0.40 제외 → buy_total=0
+    _clip_buy_decisions L178-185: `pct > 0`         → 0.40 포함 → buy_total=4,000,000
 
     결과: LLM 에 전달되는 post_buy_cash_pct 가 실제 클리핑 기준보다 크게(낙관적으로) 표시됨.
     """
@@ -144,7 +144,7 @@ class TestCritical2BuyTotalFilterMismatch:
             for d in decisions
             if d.get("type") in ("ADD", "SWAP")
             and isinstance(d.get("position_pct"), (int, float))
-            and 0 < d["position_pct"] <= 0.30
+            and 0 < d["position_pct"] <= 0.35
         )
 
     def _clip_filter(self, decisions):
@@ -159,22 +159,22 @@ class TestCritical2BuyTotalFilterMismatch:
         )
 
     def test_oversized_position_excluded_from_prompt_filter(self):
-        """[BUG 재현] position_pct=0.35 가 프롬프트 계산에서 제외됨."""
-        decisions = [{"type": "ADD", "stock_code": "000001", "position_pct": 0.35}]
+        """[BUG 재현] position_pct=0.40 가 프롬프트 계산에서 제외됨."""
+        decisions = [{"type": "ADD", "stock_code": "000001", "position_pct": 0.40}]
 
         prompt_total = self._prompt_filter(decisions)
         clip_total   = self._clip_filter(decisions)
 
-        assert prompt_total == pytest.approx(0.0), f"프롬프트 필터가 0.35 를 제외하지 않음: {prompt_total}"
-        assert clip_total == pytest.approx(0.35 * self.TOTAL), f"클리핑 필터가 0.35 를 포함하지 않음: {clip_total}"
+        assert prompt_total == pytest.approx(0.0), f"프롬프트 필터가 0.40 를 제외하지 않음: {prompt_total}"
+        assert clip_total == pytest.approx(0.40 * self.TOTAL), f"클리핑 필터가 0.40 를 포함하지 않음: {clip_total}"
         assert prompt_total != clip_total, "필터 불일치 미확인"
 
     def test_post_buy_cash_pct_overstated_in_prompt(self):
-        """[BUG 재현] 프롬프트용 post_buy_cash_pct = 30%, 실제 projected = -5%.
+        """[BUG 재현] 프롬프트용 post_buy_cash_pct = 30%, 실제 projected = -10%.
 
-        LLM 은 현금이 30% 남았다고 판단하지만 실제 클리핑은 -5% 로 하방 클리핑 발동.
+        LLM 은 현금이 30% 남았다고 판단하지만 실제 클리핑은 -10% 로 하방 클리핑 발동.
         """
-        decisions = [{"type": "ADD", "stock_code": "000001", "position_pct": 0.35}]
+        decisions = [{"type": "ADD", "stock_code": "000001", "position_pct": 0.40}]
 
         prompt_buy = self._prompt_filter(decisions)
         prompt_post_cash_pct = (self.CASH - prompt_buy) / self.TOTAL  # 3M/10M = 30%
@@ -192,11 +192,11 @@ class TestCritical2BuyTotalFilterMismatch:
             "프롬프트 값이 실제 클리핑 기준보다 낙관적이지 않음"
         )
         assert prompt_post_cash_pct == pytest.approx(0.30, abs=1e-9)
-        assert clip_info["original_projected_cash_pct"] == pytest.approx(-0.05, abs=1e-4)
+        assert clip_info["original_projected_cash_pct"] == pytest.approx(-0.10, abs=1e-4)
 
     def test_clip_applies_lower_clipping_for_oversized_position(self):
-        """_clip_buy_decisions 는 0.35 포함 → lower_clipped 발동."""
-        decisions = [{"type": "ADD", "stock_code": "000001", "position_pct": 0.35}]
+        """_clip_buy_decisions 는 0.40 포함 → lower_clipped 발동."""
+        decisions = [{"type": "ADD", "stock_code": "000001", "position_pct": 0.40}]
 
         _, clip_info = _clip_buy_decisions(
             decisions=decisions,
@@ -208,11 +208,11 @@ class TestCritical2BuyTotalFilterMismatch:
         )
 
         assert clip_info["reason"] == "lower_clipped"
-        assert clip_info["original_buy_total"] == pytest.approx(0.35 * self.TOTAL)
+        assert clip_info["original_buy_total"] == pytest.approx(0.40 * self.TOTAL)
 
     def test_filter_unification_makes_values_equal(self):
         """[수정 검증] 필터를 통일하면 prompt_buy_total == clip buy_total 이어야 함."""
-        decisions = [{"type": "ADD", "stock_code": "000001", "position_pct": 0.35}]
+        decisions = [{"type": "ADD", "stock_code": "000001", "position_pct": 0.40}]
 
         unified_total = self._clip_filter(decisions)  # 수정 후 기대 동작과 동일한 필터
 
