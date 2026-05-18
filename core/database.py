@@ -690,6 +690,21 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_last_daily_summary_before(self, date: str) -> dict | None:
+        """date(미포함) 이전 가장 최근 daily_summary 1건 반환. 없으면 None.
+
+        Why: 달력상 어제(`yesterday`) 기준으로 prev_asset 을 찾으면 월요일/연휴 직후엔
+        주말·휴장일 레코드가 없어 prev_asset 이 initial 로 fallback → 일일 수익률이
+        누적 수익률과 동일해지는 표시 버그 발생 (메모리 #5 패턴). 마지막 거래일 자산을
+        직접 가져오는 게 의미 정합적.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM daily_summary WHERE date < ? ORDER BY date DESC LIMIT 1",
+                (date,),
+            ).fetchone()
+            return dict(row) if row else None
+
     def get_weekly_pnl_pct(self) -> float:
         """최근 5거래일 누적 손익률 계산 (서킷 브레이커용, 복합수익률)"""
         with self._connect() as conn:

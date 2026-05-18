@@ -341,6 +341,75 @@ class TestDatabaseWeeklyPnl(unittest.TestCase):
                                msg="주말 데이터는 제외되어야 함")
 
 
+class TestGetLastDailySummaryBefore(unittest.TestCase):
+    """get_last_daily_summary_before — 월요일/연휴 직후 prev_asset fallback 회귀 방지.
+
+    버그: pipeline._update_daily_summary 가 (datetime.now() - 1day) 를 prev 키로
+    조회 → 주말·휴장일은 daily_summary 가 없어 None → prev_asset=initial 로 fallback
+    → daily_pnl_pct == total_pnl_pct 가 되어 저녁 보고서에 일일=누적 으로 동일 표시.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.db = Database(self.tmp.name)
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+
+    def _save(self, date: str, total_asset: float):
+        self.db.save_daily_summary({
+            "date": date,
+            "total_asset": total_asset,
+            "cash": 0,
+            "stock_value": total_asset,
+        })
+
+    def test_returns_none_when_no_records(self):
+        """빈 DB → None"""
+        self.assertIsNone(self.db.get_last_daily_summary_before("2026-05-18"))
+
+    def test_returns_single_record_when_only_one(self):
+        """단일 레코드 → 그 레코드 반환"""
+        self._save("2026-05-15", 31_000_000)
+        result = self.db.get_last_daily_summary_before("2026-05-18")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["date"], "2026-05-15")
+        self.assertAlmostEqual(result["total_asset"], 31_000_000)
+
+    def test_returns_most_recent_when_multiple(self):
+        """여러 레코드 → 가장 최근 1건 (DESC LIMIT 1)"""
+        self._save("2026-05-13", 30_500_000)
+        self._save("2026-05-14", 30_800_000)
+        self._save("2026-05-15", 31_000_000)
+        result = self.db.get_last_daily_summary_before("2026-05-18")
+        self.assertEqual(result["date"], "2026-05-15")
+
+    def test_excludes_target_date_itself(self):
+        """target date 와 같은 날짜는 제외 (< 비교)"""
+        self._save("2026-05-18", 32_000_000)  # 오늘
+        self._save("2026-05-15", 31_000_000)  # 직전 평일
+        result = self.db.get_last_daily_summary_before("2026-05-18")
+        self.assertEqual(result["date"], "2026-05-15",
+                         "target date 자체는 제외하고 직전 거래일 반환해야 함")
+
+    def test_monday_returns_friday_skipping_weekend(self):
+        """[버그 재현] 월요일 조회 시 직전 금요일 반환 (토/일 없어도)"""
+        self._save("2026-05-15", 31_000_000)  # 금요일
+        # 토(5/16), 일(5/17) 레코드 없음
+        result = self.db.get_last_daily_summary_before("2026-05-18")  # 월요일
+        self.assertIsNotNone(result, "월요일에 prev=None 반환되면 버그 재발")
+        self.assertEqual(result["date"], "2026-05-15")
+        self.assertAlmostEqual(result["total_asset"], 31_000_000)
+
+    def test_post_holiday_returns_last_trading_day(self):
+        """연휴 직후 첫 거래일 — 며칠 갭이 있어도 가장 최근 레코드 반환"""
+        self._save("2026-01-26", 30_000_000)  # 설 연휴 직전 마지막 거래일
+        # 1/27 ~ 1/30 연휴 (가정)
+        result = self.db.get_last_daily_summary_before("2026-01-31")
+        self.assertEqual(result["date"], "2026-01-26")
+
+
 class TestDatabaseTransaction(unittest.TestCase):
     """transaction() 컨텍스트 매니저 테스트"""
 

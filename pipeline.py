@@ -1610,12 +1610,13 @@ class TradingPipeline:
     def _update_daily_summary(self):
         """일일 요약 갱신 (한투 API 잔고 기준)"""
         today = datetime.now().strftime("%Y-%m-%d")
-        from datetime import timedelta
-        yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
 
         initial = self._config.risk.initial_capital
-        # 전일 종가 기준 자산 (당일 자기 자신이 아닌 어제 데이터)
-        prev_summary = self._db.get_daily_summary(yesterday)
+        # 전 거래일 기준 자산. 달력상 어제가 아니라 daily_summary 가 존재하는
+        # 마지막 거래일을 사용해야 월요일·연휴 직후 일일 수익률이 누적 수익률과
+        # 동일해지는 표시 버그(메모리 #5)를 피한다. 첫 가동 등 레코드 자체가
+        # 없는 경우만 initial 으로 fallback.
+        prev_summary = self._db.get_last_daily_summary_before(today)
         prev_asset = prev_summary.get("total_asset", initial) if prev_summary else initial
 
         # 한투 API에서 실제 잔고 조회

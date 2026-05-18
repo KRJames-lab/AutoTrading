@@ -18,7 +18,7 @@ def _make_pipeline():
     obj = object.__new__(TradingPipeline)
     obj._config = AppConfig()
     obj._db = MagicMock()
-    obj._db.get_daily_summary.return_value = {
+    obj._db.get_last_daily_summary_before.return_value = {
         "total_asset": 30_000_000,
     }
     obj._db.count_today_executions.return_value = 0
@@ -78,7 +78,7 @@ class TestFallbackPath:
         from pipeline import TradingPipeline
 
         pipe = _make_pipeline()
-        pipe._db.get_daily_summary.return_value = {"total_asset": 30_000_000}
+        pipe._db.get_last_daily_summary_before.return_value = {"total_asset": 30_000_000}
         pipe._db.get_portfolio.return_value = [
             {"current_price": 100_000, "avg_price": 100_000, "quantity": 50},
         ]
@@ -99,7 +99,7 @@ class TestFallbackPath:
         from pipeline import TradingPipeline
 
         pipe = _make_pipeline()
-        pipe._db.get_daily_summary.return_value = {"total_asset": 30_000_000}
+        pipe._db.get_last_daily_summary_before.return_value = {"total_asset": 30_000_000}
         pipe._db.get_portfolio.return_value = [
             # stock_value = 400_000 * 100 = 40_000_000 > prev_asset 30_000_000
             {"current_price": 400_000, "avg_price": 300_000, "quantity": 100},
