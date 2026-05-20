@@ -27,6 +27,17 @@ class ClaudeClient:
         self._caller_local = threading.local()  # 스레드별 호출자 이름
         # Claude CLI 절대경로 (PATH 문제 방지)
         self._claude_path = self._find_claude_path()
+        # 재시도 대기 시간 프로파일 (attempt별 sleep 초). 사이클별로 pipeline 이 갱신.
+        # 기본값은 매매/모니터/모닝리포트 같은 시간 압박 사이클 기준 (짧게 재시도).
+        self._retry_delays: list[float] = [5.0, 5.0, 5.0]
+
+    def set_retry_delays(self, delays: list[float]) -> None:
+        """재시도 대기 시간 프로파일 설정. attempt-1 인덱스로 참조.
+
+        예: [30, 90, 180] → 1차 재시도 30초 / 2차 90초 / 3차 180초 대기.
+        리스트가 max_retries 보다 짧으면 마지막 값을 반복 사용.
+        """
+        self._retry_delays = list(delays)
 
     def set_caller(self, agent_name: str):
         """현재 호출 에이전트 이름 설정 (감사 로깅용, 스레드 안전)"""
@@ -67,20 +78,27 @@ class ClaudeClient:
         """
         last_error = ""
 
+        # 사이클 정책 스냅샷 — 진행 중 다른 cron 이 set_retry_delays 로 인스턴스
+        # 상태를 덮어쓰더라도 이 호출은 시작 시점 정책으로 끝까지 동작 (race 차단).
+        delays = list(self._retry_delays)
+
         for attempt in range(max_retries + 1):
             if attempt > 0:
                 import logging
                 _logger = logging.getLogger(__name__)
 
                 if self._is_cli_timeout(last_error):
-                    # CLI 타임아웃: 인터넷은 정상, 짧은 대기 후 즉시 재시도
+                    # CLI 타임아웃/정보 없는 비정상 종료: 인터넷은 정상, 사이클 정책대로 대기 후 재시도
+                    idx = min(attempt - 1, len(delays) - 1)
+                    delay = delays[idx] if delays else 5.0
                     _logger.warning(
-                        "[Claude] 재시도 %d/%d - CLI 타임아웃, 즉시 재시도",
-                        attempt, max_retries,
+                        "[Claude] 재시도 %d/%d - CLI 일시 이슈, %ds 대기 후 재시도",
+                        attempt, max_retries, int(delay),
                     )
-                    time.sleep(5.0)
+                    time.sleep(delay)
                 else:
-                    # 네트워크 에러: 인터넷 복구 대기 후 재시도
+                    # 네트워크 에러: 인터넷 복구 대기만 — 복구 자체가 인터벌 역할이므로
+                    # 추가 sleep 제거 (이전 wait_for_internet 후 long delay 이중 대기 차단).
                     _logger.warning(
                         "[Claude] 재시도 %d/%d - 인터넷 연결 확인 중...",
                         attempt, max_retries,
@@ -90,10 +108,6 @@ class ClaudeClient:
                     ):
                         last_error = "인터넷 연결 복구 실패"
                         break
-
-                    # 지수 백오프 대기
-                    delay = min(5.0 * (2 ** (attempt - 1)), 60.0)
-                    time.sleep(delay)
 
             response = self._try_ask(
                 prompt, model, system_prompt, output_format,
@@ -119,8 +133,15 @@ class ClaudeClient:
         )
 
     def _is_cli_timeout(self, error: str) -> bool:
-        """Claude CLI 자체 타임아웃인지 판별 (네트워크 에러와 구분)"""
-        return "claude cli timeout" in error.lower()
+        """Claude CLI 측 일시 문제 — 타임아웃 또는 정보 없는 비정상 종료.
+
+        인터넷은 정상이라 가정하고 짧은 대기 후 즉시 재시도하는 분기로 분류한다.
+        "Exit code: N" fallback (stderr/stdout 모두 비어 정보 없음) 도 여기 포함 —
+        진짜 코드 에러는 stderr 에 stack trace 가 남기 때문에, fallback 메시지만
+        남은 케이스는 일시적 CLI/API 이슈일 가능성이 높음.
+        """
+        err_lower = error.strip().lower()
+        return "claude cli timeout" in err_lower or err_lower.startswith("exit code:")
 
     def _is_network_error(self, error: str) -> bool:
         """오류 메시지가 네트워크 관련인지 판별
@@ -186,7 +207,12 @@ class ClaudeClient:
             duration_ms = int((time.time() - start_time) * 1000)
 
             if result.returncode != 0:
-                error = result.stderr or f"Exit code: {result.returncode}"
+                stdout_tail = result.stdout.strip()[:500]
+                error = (
+                    result.stderr.strip()
+                    or (f"[partial stdout] {stdout_tail}" if stdout_tail else "")
+                    or f"Exit code: {result.returncode}"
+                )
                 self._log_audit(model, system_prompt, prompt, "", False, duration_ms, error)
                 return ClaudeResponse(
                     content="", success=False, error=error, duration_ms=duration_ms,

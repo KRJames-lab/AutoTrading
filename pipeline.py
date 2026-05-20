@@ -136,6 +136,8 @@ class TradingPipeline:
                 return
             self._checkpoint.mark_started("evening_collection")
 
+        # 저녁 수집: 다음 cron(다음날 07:30)까지 여유 큼 → API 일시 장애 복구 시간 길게 확보
+        self._claude.set_retry_delays([180.0, 300.0, 600.0])
         self._ensure_internet("저녁 수집")
 
         logger.info("=== 저녁 정보 수집 시작 ===")
@@ -178,6 +180,8 @@ class TradingPipeline:
                 return
             self._checkpoint.mark_started("morning_collection")
 
+        # 아침 수집~08:30 동시호가까지 60분 윈도우 → 옵션 C 지수 백오프 (총 5분 대기)
+        self._claude.set_retry_delays([30.0, 90.0, 180.0])
         self._ensure_internet("아침 수집")
 
         logger.info("=== 아침 글로벌 수집 시작 ===")
@@ -772,6 +776,8 @@ class TradingPipeline:
                 return
             self._checkpoint.mark_started("morning_pipeline")
 
+        # 분석 체인: 08:30 동시호가 직격 → 옵션 C (총 5분 대기) 로 짧게 회복 시도
+        self._claude.set_retry_delays([30.0, 90.0, 180.0])
         self._ensure_internet("아침 파이프라인")
 
         # 분석 이미 완료된 경우 건너뛰기 (재시작 복구용)
@@ -1270,6 +1276,8 @@ class TradingPipeline:
 
     def run_monitor(self):
         """장중 모니터링 (1분 간격) - 손절/트레일링/워치리스트 진입 (DART는 별도 cron)"""
+        # 1분 사이클이라 long retry 가 다음 사이클을 침범하지 않도록 짧게 유지
+        self._claude.set_retry_delays([5.0, 5.0, 5.0])
         result = self._monitor.check(trading_agent=self._trading)
         alerts = result.data.get("alerts", [])
         sell_orders = result.data.get("sell_orders", [])
@@ -1300,6 +1308,8 @@ class TradingPipeline:
                 return
             self._checkpoint.mark_started("morning_report")
 
+        # 분석 체인이 set 한 long retry 가 남지 않도록 명시 reset (현상 유지 정책)
+        self._claude.set_retry_delays([5.0, 5.0, 5.0])
         logger.info("=== 오전 분석 보고서 생성 시작 ===")
         try:
             result = self._morning_report.generate_morning()
