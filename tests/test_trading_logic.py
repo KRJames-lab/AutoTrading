@@ -140,7 +140,8 @@ class TestCalcQuantityReduce:
 
         시나리오: 보유 19주 × 200_000 = 3.8M (총자산 30M 의 12.67%).
         잔존 목표 5% 면 매도해야 할 자산 = (12.67% - 5%) × 30M = 약 2.3M.
-        현재가 200_000 으로 나누면 약 11.5주 → int 후 11주.
+        현재가 200_000 으로 나누면 약 11.5주 → half-up 후 12주
+        (2026-05-22 정책: int 내림 → half-up 반올림 `int(x + 0.5)`).
         """
         portfolio = [{
             "stock_code": "068270", "stock_name": "셀트리온",
@@ -154,8 +155,8 @@ class TestCalcQuantityReduce:
         # current_pct = 19 * 200_000 / 30_000_000 = 0.12666...
         # diff = 0.12666 - 0.05 = 0.07666
         # diff_amount = 0.07666 * 30_000_000 = 2_300_000
-        # qty = int(2_300_000 / 200_000) = 11
-        assert qty == 11
+        # raw_qty = 2_300_000 / 200_000 = 11.5 → int(11.5 + 0.5) = 12 (half-up)
+        assert qty == 12
 
     def test_reduce_zero_target_treats_as_exit(self):
         """REDUCE + sell_target_pct=0 → 전량 매도와 동형 (홀딩 cap)."""
@@ -192,10 +193,14 @@ class TestCalcQuantityReduce:
         args, kwargs = agent._db.update_watchlist_status.call_args
         assert "EXPIRED" in args, f"EXPIRED 호출 안 됨: {args}, {kwargs}"
 
-    def test_reduce_fractional_lt_one_share_skipped_and_expired(self):
-        """REDUCE 결과 1주 미만 → SKIPPED + EXPIRED + 0 반환."""
+    def test_reduce_fractional_lt_half_share_promotes_to_exit(self):
+        """REDUCE 결과 0.5주 미만 → EXIT 승격 (holding_qty 전량 반환).
+
+        2026-05-22: 매니저의 작은 비율 REDUCE 가 SKIPPED 되어 매도 의사가 사라지는
+        문제 해결. 0.5 미만은 부분 감축이 의미 없으므로 전량 청산으로 승격.
+        """
         # 보유 100주 × 1000 = 100_000 (총 30M 의 ≈0.3333%)
-        # 잔존 목표 0.333% → diff ≈ 0.0033%·30M = 100원 / 1000 = 0.1주
+        # 잔존 목표 0.333% → diff ≈ 0.0033%·30M = 100원 / 1000 = 0.1주 → EXIT 승격
         portfolio = [{
             "stock_code": "001", "quantity": 100,
             "avg_price": 1_000, "current_price": 1_000,
@@ -204,9 +209,117 @@ class TestCalcQuantityReduce:
             "action": "SELL", "stock_code": "001",
             "type": "REDUCE", "sell_target_pct": 0.00333,
         }
-        agent, qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
-        assert qty == 0
-        assert agent._db.update_watchlist_status.called
+        _, qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        assert qty == 100, f"EXIT 승격으로 holding_qty=100 전량 반환해야 함 (got {qty})"
+
+    def test_reduce_rounds_near_2_shares(self):
+        """REDUCE 결과 raw_qty≈2.0 → half-up 2주 매도."""
+        # 보유 10주 × 100_000 = 1_000_000 (총 30M 의 ≈3.333%)
+        # 잔존 목표 ≈2.667% → diff ≈ 0.667%·30M = 200_000원 / 100_000 = 2.0주 → 2주
+        portfolio = [{
+            "stock_code": "001", "quantity": 10,
+            "avg_price": 100_000, "current_price": 100_000,
+        }]
+        item = {
+            "action": "SELL", "stock_code": "001",
+            "type": "REDUCE", "sell_target_pct": 0.02667,
+        }
+        _, qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        # raw_qty ≈ 1.999 → int(1.999 + 0.5) = int(2.499) = 2
+        assert qty == 2, f"half-up 으로 2주 매도 (got {qty})"
+
+    def test_reduce_rounds_point_eight_to_one_share(self):
+        """사용자 예시: 0.8주 → 1주 (half-up).
+
+        보유 100주 × 10_000 = 1_000_000 (총 30M 의 3.333%)
+        sell_target_pct 를 조절해 raw_qty ≈ 0.8 이 나오도록 구성.
+        """
+        portfolio = [{
+            "stock_code": "001", "quantity": 100,
+            "avg_price": 10_000, "current_price": 10_000,
+        }]
+        # current_pct = 100·10_000 / 30M = 0.033333...
+        # sell_target_pct = 0.033067 → diff ≈ 0.0002663 → amount ≈ 7_990원
+        # raw_qty = 7_990 / 10_000 ≈ 0.799 → int(0.799 + 0.5) = int(1.299) = 1
+        item = {
+            "action": "SELL", "stock_code": "001",
+            "type": "REDUCE", "sell_target_pct": 0.033067,
+        }
+        _, qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        assert qty == 1, f"0.8주 → half-up 후 1주 (got {qty})"
+
+    def test_reduce_exact_half_share_rounds_up_to_one(self):
+        """raw_qty == 0.5 → half-up 으로 1주 (banker's 와 차이).
+
+        Python round(0.5)=0 (banker's) 이라면 EXIT 승격 됐을 케이스인데,
+        half-up `int(0.5 + 0.5) = 1` 이므로 1주 부분 매도 유지.
+
+        부동소수점 안전 시나리오: 보유 2주×100원=200원, total_asset=400원.
+        current_pct=0.5, sell_target_pct=0.375 → diff=0.125 → amount=50원
+        → raw_qty=50/100=0.5 (모두 정수 분수 산술, 부동소수점 오차 없음).
+        EXIT 승격이면 2주, half-up 이면 1주 → 구분 가능.
+        """
+        portfolio = [{
+            "stock_code": "001", "quantity": 2,
+            "avg_price": 100, "current_price": 100,
+        }]
+        item = {
+            "action": "SELL", "stock_code": "001",
+            "type": "REDUCE", "sell_target_pct": 0.375,
+        }
+        _, qty = self._calc(item, portfolio=portfolio, total_asset=400)
+        assert qty == 1, f"raw_qty=0.5 → half-up 1주 (got {qty}); 0이면 EXIT 승격 회귀"
+
+    def test_reduce_two_point_five_rounds_up_to_three(self):
+        """raw_qty == 2.5 → half-up 3주 (banker's round(2.5)=2 와 차이).
+
+        사용자 정책 결정: 짝수.5 케이스도 무조건 올림.
+        """
+        # 보유 10주 × 100_000 = 1_000_000 (총 30M 의 0.033333)
+        # sell_target_pct=0.024999... → diff ≈ 0.008333 → amount ≈ 250_000
+        # raw_qty = 250_000 / 100_000 = 2.5 → int(2.5 + 0.5) = 3
+        portfolio = [{
+            "stock_code": "001", "quantity": 10,
+            "avg_price": 100_000, "current_price": 100_000,
+        }]
+        item = {
+            "action": "SELL", "stock_code": "001",
+            "type": "REDUCE", "sell_target_pct": 0.0249999,
+        }
+        _, qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        assert qty == 3, f"raw_qty=2.5 → half-up 3주 (got {qty})"
+
+    def test_reduce_raw_qty_below_half_promotes_to_exit(self):
+        """raw_qty=0.49 → half-up int(0.49+0.5)=int(0.99)=0 → EXIT 승격.
+
+        0.5 미만이면 매니저 의사 보존을 위해 holding_qty 전량 매도로 승격.
+        """
+        # 보유 100주 × 1_000 = 100_000 (총 30M 의 0.003333)
+        # sell_target_pct=0.003317 → diff=0.0000163 → amount≈490원 → raw_qty=0.49
+        portfolio = [{
+            "stock_code": "001", "quantity": 100,
+            "avg_price": 1_000, "current_price": 1_000,
+        }]
+        item = {
+            "action": "SELL", "stock_code": "001",
+            "type": "REDUCE", "sell_target_pct": 0.003317,
+        }
+        _, qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
+        # raw_qty ≈ 0.49 → int(0.99) = 0 → < 1 → EXIT 승격 → holding=100
+        assert qty == 100, f"raw_qty<0.5 → EXIT 승격으로 holding=100 (got {qty})"
+
+    def test_reduce_total_asset_zero_blocks_sell(self):
+        """REDUCE: total_asset=0 → 수량 계산 불가, 0 반환 (BUY 분기와 동형 안전판)."""
+        portfolio = [{
+            "stock_code": "001", "quantity": 10,
+            "avg_price": 100_000, "current_price": 100_000,
+        }]
+        item = {
+            "action": "SELL", "stock_code": "001",
+            "type": "REDUCE", "sell_target_pct": 0.05,
+        }
+        _, qty = self._calc(item, portfolio=portfolio, total_asset=0)
+        assert qty == 0, f"total_asset=0 → REDUCE 차단 (got {qty})"
 
     def test_reduce_caps_at_holding_qty(self):
         """부동소수점 오차로 sell_qty 가 holding_qty 초과 시도해도 cap 적용."""
@@ -230,13 +343,14 @@ class TestCalcQuantityReduce:
             "avg_price": 50_000, "current_price": 200_000,  # 가격 4배 상승
         }]
         # current_pct = 10 × 200_000 / 30M = 0.06666...
-        # 잔존 목표 0.03 → diff = 0.03666 × 30M = 1.1M → qty = 1.1M / 200_000 = 5
+        # 잔존 목표 0.03 → diff = 0.03666 × 30M = 1.1M → raw_qty = 1.1M / 200_000 = 5.5
+        # int(5.5 + 0.5) = 6 (half-up, 2026-05-22 정책)
         item = {
             "action": "SELL", "stock_code": "001",
             "type": "REDUCE", "sell_target_pct": 0.03,
         }
         _, qty = self._calc(item, portfolio=portfolio, total_asset=30_000_000)
-        assert qty == 5
+        assert qty == 6
 
     def test_reduce_invalid_target_returns_zero(self):
         """REDUCE + sell_target_pct 가 None/bool/음수 → 0 반환 (sell_calculator 와 동형)."""

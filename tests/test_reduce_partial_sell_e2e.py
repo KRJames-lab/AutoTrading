@@ -164,10 +164,11 @@ class TestReducePartialSellE2E(unittest.TestCase):
         # current_pct = 19 × 200_000 / 30M = 0.12666...
         # diff = 0.12666 - 0.05 = 0.07666
         # diff_amount = 0.07666 × 30M = 2_300_000
-        # qty = int(2_300_000 / 200_000) = 11
-        self.assertEqual(qty, 11,
-                         f"기대: 11주 매도 (전량 19주 X). 실제: {qty}주")
-        # 셀트리온 잔존 = 19 - 11 = 8 → 비중 ≈ 8 × 200_000 / 30M = 5.33% ≈ 매니저 목표 5%
+        # raw_qty = 2_300_000 / 200_000 = 11.5 → int(11.5 + 0.5) = 12 (half-up,
+        # 2026-05-22 정책: int 내림 → half-up 반올림 + 0.5 미만은 EXIT 승격)
+        self.assertEqual(qty, 12,
+                         f"기대: 12주 매도 (전량 19주 X). 실제: {qty}주")
+        # 셀트리온 잔존 = 19 - 12 = 7 → 비중 ≈ 7 × 200_000 / 30M = 4.67% ≈ 매니저 목표 5%
 
     def test_e2e_swap_normalized_and_split(self):
         """SWAP 결정이 risk 단계에서 EXIT/ADD 로 정규화되어 watchlist 까지 분리 보존"""

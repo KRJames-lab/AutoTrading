@@ -954,7 +954,8 @@ class TradingAgent(BaseAgent):
         - type=EXIT: 보유 전량
         - type=REDUCE: (current_pct - sell_target_pct) × total_asset / current_price
           * 잔존 목표 ≥ 현재 비중 → EXPIRED + WARNING + 0
-          * 1주 미만 → EXPIRED + SKIPPED + 0
+          * 0.5주 미만 → EXIT 승격 (holding_qty 전량 반환, 매니저 의사 보존)
+          * 그 외 → half-up 반올림 (0.5→1, 1.5→2, 2.5→3)
           * 부동소수점 cap 으로 보유 수량 초과 방지
         - type=NULL/기타: 매도 차단 + WARNING (legacy 잔류 보호)
 
@@ -1066,23 +1067,27 @@ class TradingAgent(BaseAgent):
                     )
                 return 0
 
-            sell_qty = int(amount / current_price)
+            raw_qty = amount / current_price
+            # half-up 반올림: 0.5 이상은 무조건 올림 (1.5→2, 2.5→3, 0.8→1, 0.5→1).
+            # Python `round()` 는 banker's rounding (round half to even) 이라
+            # `round(0.5)=0`, `round(2.5)=2` 가 되어 사용자 정책과 어긋남.
+            # `int(x + 0.5)` 는 양수 x 에 대해 half-up 동등 (음수는 결과 다르지만
+            # raw_qty 는 항상 ≥ 0 이므로 안전).
+            sell_qty = int(raw_qty + 0.5)
             sell_qty = min(sell_qty, holding_qty)  # 부동소수점 cap
 
             if sell_qty < 1:
-                logger.info(
-                    "[수량계산] %s REDUCE 결과 1주 미만 (%.2f주) — SKIPPED + EXPIRED",
-                    stock_name, amount / current_price,
+                # 0.5 미만 (예: 0.16, 0.36) — REDUCE 비율이 너무 작아 의미 있는 부분 감축 불가.
+                # 매니저의 매도 의사를 살려 EXIT 으로 승격 (전량 매도).
+                # 운영 로그에 grep-able 이벤트 토큰을 남겨 audit 추적성 확보
+                # (watchlist row 의 type 은 매니저 결정 보존을 위해 REDUCE 그대로 유지).
+                logger.warning(
+                    "[수량계산] %s [event=REDUCE_PROMOTED_TO_EXIT] "
+                    "raw_qty=%.4f holding_qty=%d current_price=%.2f "
+                    "sell_target_pct=%.4f → 전량 매도 승격",
+                    stock_name, raw_qty, holding_qty, current_price, sell_target_pct,
                 )
-                try:
-                    self._db.update_watchlist_status(
-                        today, stock_code, "EXPIRED",
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "[수량계산] %s EXPIRED 처리 실패: %s", stock_name, e,
-                    )
-                return 0
+                return holding_qty
 
             return sell_qty
 
