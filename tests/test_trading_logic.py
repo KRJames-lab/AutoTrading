@@ -51,13 +51,38 @@ class TestCalcQuantity:
         qty = self._calc(item, total_asset=30_000_000)
         assert qty == 600
 
-    def test_buy_floors_to_integer(self):
-        """BUY: 나눗셈 결과가 소수일 때 내림 처리 (int, not round)."""
-        # 3천만 * 10% = 300만 / 13333원 = 225.0... → 225주
+    def test_buy_rounds_half_up_to_integer(self):
+        """BUY: 나눗셈 결과가 소수일 때 half-up 반올림 (2026-05-22 정책).
+
+        이 시나리오는 raw_qty=225.005 라 int 내림과 half-up 결과가 둘 다 225 로 동일.
+        (half-up 효과가 드러나는 .5 경계 케이스는 test_buy_rounds_one_point_five 참고)
+        """
+        # 3천만 * 10% = 300만 / 13333원 = 225.005... → half-up 225주
         item = {"action": "BUY", "stock_code": "000000", "entry_price": 13_333, "position_pct": 0.10}
         qty = self._calc(item, total_asset=30_000_000)
-        expected = int(3_000_000 / 13_333)
-        assert qty == expected
+        assert qty == 225
+
+    def test_buy_rounds_one_point_five(self):
+        """BUY: raw_qty=1.5 → half-up 2주 (2026-05-22 SELL REDUCE 와 정책 통일).
+
+        기존 int 내림 정책에선 1주, 새 half-up 으로는 2주 — 변경 효과 명시 검증.
+        """
+        # total_asset=30, position_pct=0.1, entry_price=2
+        # additional_amount = 30 * 0.1 = 3 / 2 = 1.5 → half-up = 2
+        item = {"action": "BUY", "stock_code": "000000", "entry_price": 2, "position_pct": 0.1}
+        qty = self._calc(item, total_asset=30)
+        assert qty == 2, f"half-up 으로 2주 (기존 int 내림이면 1주 회귀, got {qty})"
+
+    def test_buy_rounds_two_point_five(self):
+        """BUY: raw_qty=2.5 → half-up 3주 (banker's round(2.5)=2 와도 차이).
+
+        SELL REDUCE 의 2.5→3 정책과 동일 (BUY/SELL 공식 통일).
+        """
+        # total_asset=50, position_pct=0.1, entry_price=2
+        # additional_amount = 50 * 0.1 = 5 / 2 = 2.5 → half-up = 3
+        item = {"action": "BUY", "stock_code": "000000", "entry_price": 2, "position_pct": 0.1}
+        qty = self._calc(item, total_asset=50)
+        assert qty == 3, f"half-up 으로 3주 (got {qty})"
 
     def test_buy_minimum_one_share(self):
         """BUY: 계산 결과가 0 이하여도 최소 1주 반환."""

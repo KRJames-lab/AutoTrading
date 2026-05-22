@@ -916,7 +916,11 @@ class TradingAgent(BaseAgent):
             )
             return 0
 
-        target_qty = max(1, int(additional_amount / entry_price))
+        # half-up 반올림 (SELL REDUCE 와 통일된 정책, 2026-05-22):
+        # `int(x + 0.5)` 는 양수 x 에 대해 half-up 동등 (1.5→2, 2.5→3).
+        # additional_amount > 0 이지만 raw_qty < 0.5 인 케이스는 max(1, 0)=1 가드로
+        # 최소 1주 강제 진입 (SELL 의 0.5 미만 → EXIT 승격 과 대칭되는 진입 의사 보존).
+        target_qty = max(1, int(additional_amount / entry_price + 0.5))
 
         if current_value > 0:
             current_pct_log = (
