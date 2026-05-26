@@ -1275,7 +1275,11 @@ class TradingPipeline:
         logger.info("[워치리스트] 미체결 항목 만료 처리 완료")
 
     def run_monitor(self):
-        """장중 모니터링 (1분 간격) - 손절/트레일링/워치리스트 진입 (DART는 별도 cron)"""
+        """장중 모니터링 (1분 간격) - 손절/트레일링/워치리스트 진입 (DART는 별도 cron).
+
+        PnL 대시보드는 내장 HTTP 서버(scripts/pnl_dashboard_server.py) 가 접속/새로고침
+        시점에 동적 생성. monitor 는 PnL 갱신을 더 이상 책임지지 않음.
+        """
         # 1분 사이클이라 long retry 가 다음 사이클을 침범하지 않도록 짧게 유지
         self._claude.set_retry_delays([5.0, 5.0, 5.0])
         result = self._monitor.check(trading_agent=self._trading)
@@ -1624,10 +1628,22 @@ class TradingPipeline:
         initial = self._config.risk.initial_capital
         # 전 거래일 기준 자산. 달력상 어제가 아니라 daily_summary 가 존재하는
         # 마지막 거래일을 사용해야 월요일·연휴 직후 일일 수익률이 누적 수익률과
-        # 동일해지는 표시 버그(메모리 #5)를 피한다. 첫 가동 등 레코드 자체가
-        # 없는 경우만 initial 으로 fallback.
+        # 동일해지는 표시 버그(메모리 #5)를 피한다.
+        #
+        # 메모리 #16 (dict.get 함정) 적용 — total_asset 키가 있어도 값이 None/0
+        # 인 경우가 있을 수 있어 명시적 검증. prev 가 None 또는 손상이면
+        # daily_pnl_pct=0 으로 저장 (initial 30M fallback 폐기).
+        # initial fallback 은 buggy data 의 원인이었음 — 5/22 발견된 5건
+        # (4/13, 4/27, 5/4, 5/6, 5/11) 모두 (total - 30M) / 30M 공식과 일치.
         prev_summary = self._db.get_last_daily_summary_before(today)
-        prev_asset = prev_summary.get("total_asset", initial) if prev_summary else initial
+        prev_asset_raw = prev_summary.get("total_asset") if prev_summary else None
+        prev_asset = prev_asset_raw if prev_asset_raw and prev_asset_raw > 0 else None
+        if prev_summary is not None and prev_asset is None:
+            logger.warning(
+                "[일일요약] prev_summary.total_asset 손상 (raw=%s, date=%s) — "
+                "daily_pnl_pct=0 으로 저장 (initial fallback 폐기)",
+                prev_asset_raw, prev_summary.get("date"),
+            )
 
         # 한투 API에서 실제 잔고 조회
         try:
@@ -1652,11 +1668,20 @@ class TradingPipeline:
             )
             # 음수 cash 방지 클램프. 당일 주가 급등으로 stock_value > prev_asset 일 때
             # 음수가 DB 에 저장되면 이후 현금 비중 계산이 전부 왜곡된다.
-            cash = max(0, prev_asset - stock_value)
+            # prev_asset 손상 시엔 보수적으로 cash=0 (stock_value 만 자산으로 인식).
+            if prev_asset is not None:
+                cash = max(0, prev_asset - stock_value)
+            else:
+                cash = 0
             total_asset = cash + stock_value
 
-        daily_pnl = total_asset - prev_asset
-        daily_pnl_pct = daily_pnl / prev_asset if prev_asset > 0 else 0
+        if prev_asset is not None:
+            daily_pnl = total_asset - prev_asset
+            daily_pnl_pct = daily_pnl / prev_asset
+        else:
+            # 첫 가동일 또는 prev 손상 — daily_pnl 비교 불가능 → 0 으로 저장
+            daily_pnl = 0
+            daily_pnl_pct = 0
         total_pnl = total_asset - initial
         total_pnl_pct = total_pnl / initial if initial > 0 else 0
 

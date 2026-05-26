@@ -719,6 +719,105 @@ class Database:
             return math.prod(1 + (r["daily_pnl_pct"] or 0) for r in rows) - 1
 
     # ================================================================
+    # PnL 대시보드 — daily_summary 기반 집계 메서드
+    # ================================================================
+
+    def get_recent_daily_summaries(self, limit: int = 30) -> list[dict]:
+        """최근 N건의 daily_summary 를 최신순으로 반환 (PnL 대시보드 일별 차트용)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM daily_summary
+                   ORDER BY date DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_monthly_pnl(self, months: int = 12) -> list[dict]:
+        """월 단위 그룹핑 복합 수익률.
+
+        반환 dict: {month: 'YYYY-MM', end_total_asset, monthly_pnl_pct, days}
+        monthly_pnl_pct 단위는 daily_pnl_pct 와 동일 (소수, 0.01 = 1%).
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT substr(date, 1, 7) AS month,
+                          date,
+                          total_asset,
+                          daily_pnl_pct
+                   FROM daily_summary
+                   ORDER BY date ASC""",
+            ).fetchall()
+            if not rows:
+                return []
+
+            grouped: dict[str, list] = {}
+            for r in rows:
+                grouped.setdefault(r["month"], []).append(r)
+
+            result = []
+            for month, items in sorted(grouped.items()):
+                cum = 1.0
+                for it in items:
+                    cum *= 1 + (it["daily_pnl_pct"] or 0)
+                result.append({
+                    "month": month,
+                    "end_total_asset": items[-1]["total_asset"],
+                    "monthly_pnl_pct": cum - 1,
+                    "days": len(items),
+                })
+            return result[-months:]
+
+    def get_ytd_daily_summaries(self, year: str) -> list[dict]:
+        """지정 연도(YYYY) 의 daily_summary 를 날짜 오름차순으로 반환 (연간 누적 차트용)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM daily_summary
+                   WHERE date LIKE ?
+                   ORDER BY date ASC""",
+                (f"{year}-%",),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_position_contribution(self) -> list[dict]:
+        """현재 보유 종목 (portfolio) 의 미실현 손익 기여도. 절대값 차순.
+
+        반환 dict: {stock_code, stock_name, realized, unrealized, contribution}.
+        - unrealized = contribution = (current_price - avg_price) * quantity
+        - realized 는 0 (보유 종목만 다룸 — 매도된 종목은 KPI 의 누적 수익률에 합산되어 있음)
+
+        Why 보유 종목만: 매도 완료된 종목의 실현 손익을 trade_executions 에서 정확히
+        계산하려면 BUY/SELL 이력이 완전해야 하는데, 모의투자 초기 시드된 portfolio 가
+        trade_executions 에 BUY 기록 없이 매도만 들어가는 케이스가 발견되어
+        (5/22, 삼성전자/대한항공 등) 잘못된 큰 값이 차트에 표시되는 사고가 있었음.
+        단순화하여 portfolio 의 미실현만 표시 → 정확성 보장.
+        """
+        with self._connect() as conn:
+            portfolio_rows = conn.execute(
+                """SELECT stock_code, stock_name, avg_price, quantity, current_price
+                   FROM portfolio"""
+            ).fetchall()
+
+        contributions: list[dict] = []
+        for r in portfolio_rows:
+            current = r["current_price"] or 0
+            avg = r["avg_price"] or 0
+            qty = r["quantity"] or 0
+            unrealized = (current - avg) * qty
+            contributions.append({
+                "stock_code": r["stock_code"],
+                "stock_name": r["stock_name"],
+                "realized": 0.0,
+                "unrealized": unrealized,
+                "contribution": unrealized,
+            })
+
+        return sorted(
+            contributions,
+            key=lambda x: abs(x["contribution"]),
+            reverse=True,
+        )
+
+    # ================================================================
     # pipeline_state (수집 성공 여부 영속)
     # ================================================================
 
